@@ -1,0 +1,9 @@
+numpy
+pandas
+matplotlib
+scipy
+openseespy
+MDOFModel
+
+[pelicun]
+pelicun>=3.3

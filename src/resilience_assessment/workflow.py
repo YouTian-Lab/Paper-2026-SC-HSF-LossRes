@@ -1,0 +1,255 @@
+"""研究流程调度模块。
+
+本模块只负责把模型校核、IDA、危险性、损失、韧性、风险和绘图等阶段串联起来；
+具体计算逻辑保留在各自功能模块中，便于论文分析流程复现和后续替换。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+from .calibration import run_period_check
+from .config import StudyConfig, load_config
+from .hazard import build_hazard_curve, write_hazard_outputs
+from .ida import ida_results_are_complete, run_ida
+from .loss import loss_results_are_complete, run_loss_assessment
+from .plots import create_all_figures, create_design_level_figures
+from .pushover import run_cyclic_pushover_stage, run_model_plot_stage
+from .records import select_seed_records
+from .resilience import run_resilience_assessment
+from .risk import build_risk_outputs
+from .runner import run_time_history_set
+from .utils import ensure_project_dirs, project_root
+
+
+def load_default_config() -> StudyConfig:
+    """读取默认研究配置，并创建项目运行所需目录。"""
+
+    root = project_root()
+    ensure_project_dirs(root)
+    return load_config(root / "data" / "default_config.json")
+
+
+def check_models(config: StudyConfig) -> pd.DataFrame:
+    """运行重力分析和模态分析，写出模型周期校核结果。"""
+
+    return run_period_check(config, project_root() / "results" / "model_periods.csv")
+
+
+def run_design_level_response(config: StudyConfig) -> pd.DataFrame:
+    """运行可选的 SLE、DBE、MCE 三水准时程分析。
+
+    该函数不属于正式损失和韧性主流程，仅用于需要单独绘制三水准响应包络时调用。
+    """
+
+    rows = []
+    root = project_root()
+    for system in config.systems:
+        for level in config.levels:
+            records = select_seed_records(config, system, level=level)
+            rows.extend(
+                run_time_history_set(
+                    config=config,
+                    system=system,
+                    records=records,
+                    output_root=root / "tmp" / "time_history" / system / level,
+                    level=level,
+                    scale=1.0,
+                )
+            )
+    response = pd.DataFrame(rows)
+    response.to_csv(root / "results" / "response_edp.csv", index=False)
+    return response
+
+
+def _angle_frame_period(periods_path: Path) -> float:
+    """读取角钢框架一阶周期，作为统一 IM 参考周期。"""
+
+    periods = pd.read_csv(periods_path)
+    return float(periods.loc[periods["system"] == "angle_mrf", "T1_s"].iloc[0])
+
+
+def _load_ida_results() -> pd.DataFrame:
+    """读取 IDA 结果，供后续损失、韧性和风险阶段复用。"""
+
+    ida_path = project_root() / "results" / "ida_results.csv"
+    if not ida_path.exists():
+        raise FileNotFoundError("请先完成 IDA 分析，再进行损失、韧性或风险评估。")
+    return pd.read_csv(ida_path)
+
+
+def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.DataFrame:
+    """运行或复用 IDA 分析结果。
+
+    默认情况下，如果 ``results/ida_results.csv`` 已覆盖当前配置要求的全部
+    ``system-record-IM`` 工况，则直接读取并返回，不重新执行耗时的动力分析。
+    """
+
+    root = project_root()
+    ida_path = root / "results" / "ida_results.csv"
+    periods_path = root / "results" / "model_periods.csv"
+    if not periods_path.exists():
+        check_models(config)
+
+    if not force_recompute and ida_results_are_complete(config, ida_path):
+        return pd.read_csv(ida_path)
+
+    if force_recompute and ida_path.exists():
+        ida_path.unlink()
+
+    period_ref = _angle_frame_period(periods_path)
+    ida = run_ida(
+        config=config,
+        period_ref_s=period_ref,
+        im_values_g=config.ida_im_values_g,
+        max_records=config.ida_max_records,
+        checkpoint_path=ida_path,
+    )
+    ida.to_csv(ida_path, index=False)
+    return ida
+
+
+def run_pushover_stage(config: StudyConfig) -> pd.DataFrame:
+    """运行一圈静力推覆滞回分析。"""
+
+    return run_cyclic_pushover_stage(config)
+
+
+def plot_model_stage(config: StudyConfig) -> None:
+    """绘制结构模型图和模态振型图。"""
+
+    run_model_plot_stage(config)
+
+
+def run_hazard_stage(config: StudyConfig) -> pd.DataFrame:
+    """单独拟合危险性曲线，并写出危险性结果。"""
+
+    root = project_root()
+    periods_path = root / "results" / "model_periods.csv"
+    if not periods_path.exists():
+        check_models(config)
+    period_ref = _angle_frame_period(periods_path)
+    hazard = build_hazard_curve(config, period_ref_s=period_ref)
+    write_hazard_outputs(hazard, root / "results")
+    return hazard.curve
+
+
+def run_ida_and_hazard(config: StudyConfig, force_recompute_ida: bool = False) -> pd.DataFrame:
+    """兼容旧调用：依次运行 IDA 与 Hazard 两个独立阶段。"""
+
+    ida = run_ida_stage(config, force_recompute=force_recompute_ida)
+    run_hazard_stage(config)
+    return ida
+
+
+def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.DataFrame:
+    """运行或复用构件级损失评估结果。
+
+    默认情况下，如果 ``results/loss_results.csv`` 已完整覆盖当前 IDA 强度点、结构体系
+    和角钢费用情景，则直接读取已有结果，避免重复执行耗时的 pelicun/MDOFModel 损失分析。
+    """
+
+    root = project_root()
+    loss_path = root / "results" / "loss_results.csv"
+    ida = _load_ida_results()
+    if not force_recompute and loss_results_are_complete(config, ida, loss_path):
+        return pd.read_csv(loss_path)
+    if force_recompute and loss_path.exists():
+        loss_path.unlink()
+    loss = run_loss_assessment(config, ida)
+    loss.to_csv(loss_path, index=False)
+    return loss
+
+
+def run_resilience_stage(config: StudyConfig) -> pd.DataFrame:
+    """基于已有损失样本运行独立的韧性评估，并写出恢复指标。"""
+
+    root = project_root()
+    loss_path = root / "results" / "loss_results.csv"
+    if not loss_path.exists():
+        raise FileNotFoundError("请先完成损失评估，再进行韧性评估。")
+    loss = pd.read_csv(loss_path)
+    resilience = run_resilience_assessment(config, loss)
+    resilience.to_csv(root / "results" / "resilience_results.csv", index=False)
+    return resilience
+
+
+def run_risk_stage(config: StudyConfig) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """基于损失结果和危险性曲线生成年化风险结果。"""
+
+    root = project_root()
+    loss_path = root / "results" / "loss_results.csv"
+    hazard_path = root / "results" / "hazard_curve.csv"
+    if not loss_path.exists():
+        raise FileNotFoundError("请先完成损失评估，再进行年化风险计算。")
+    if not hazard_path.exists():
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    return build_risk_outputs(pd.read_csv(loss_path), pd.read_csv(hazard_path), root / "results")
+
+
+def run_loss_resilience_and_risk(
+    config: StudyConfig,
+    force_recompute_loss: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """兼容旧调用：依次运行损失、韧性和年化风险三个独立阶段。"""
+
+    loss = run_loss_stage(config, force_recompute=force_recompute_loss)
+    resilience = run_resilience_stage(config)
+    run_risk_stage(config)
+    return loss, resilience
+
+
+def make_figures(config: StudyConfig) -> None:
+    """根据已有结果生成英文标注的论文图件。"""
+
+    create_all_figures(config)
+
+
+def make_design_level_figures(config: StudyConfig) -> None:
+    """根据可选三水准时程结果生成响应包络图。"""
+
+    create_design_level_figures(config)
+
+
+def run_smoke_check(config: StudyConfig) -> pd.DataFrame:
+    """运行快速验证流程。
+
+    该函数只取每个结构体系一条 SLE 记录，适合修改模型或环境后确认 OpenSeesPy、
+    recorder 和 EDP 汇总仍然可用。
+    """
+
+    root = project_root()
+    check_models(config)
+    rows = []
+    for system in config.systems:
+        records = select_seed_records(config, system, level="SLE", max_records=1)
+        rows.extend(
+            run_time_history_set(
+                config=config,
+                system=system,
+                records=records,
+                output_root=root / "tmp" / "smoke" / system,
+                level="SLE",
+                scale=0.15,
+            )
+        )
+    smoke = pd.DataFrame(rows)
+    smoke.to_csv(root / "results" / "smoke_edp.csv", index=False)
+    return smoke
+
+
+def run_complete_study(force_recompute_ida: bool = False, force_recompute_loss: bool = False) -> None:
+    """按论文研究顺序运行完整分析流程。"""
+
+    config = load_default_config()
+    check_models(config)
+    plot_model_stage(config)
+    run_pushover_stage(config)
+    run_ida_stage(config, force_recompute=force_recompute_ida)
+    run_hazard_stage(config)
+    run_loss_stage(config, force_recompute=force_recompute_loss)
+    run_resilience_stage(config)
+    run_risk_stage(config)
+    make_figures(config)

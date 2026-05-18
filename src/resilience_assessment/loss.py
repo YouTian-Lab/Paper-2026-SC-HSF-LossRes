@@ -1,0 +1,425 @@
+"""基于 MDOFModel + pelicun 的构件级损失评估模块。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+from MDOFModel.analysis import Collapse
+from MDOFModel.loss.PelicunLossAssessment import PelicunLossAssessment
+
+from .components import component_inventory, custom_angle_model, custom_angle_total_quantity, validate_standard_component_ids
+from .config import StudyConfig
+from .utils import project_root
+
+M2_TO_FT2 = 10.7639104167
+
+
+OCCUPANCY_TO_MDOF = {
+    "RES1": "APARTMENT",
+    "RES2": "APARTMENT",
+    "RES3": "APARTMENT",
+    "OFFICE": "OFFICE",
+    "COMMERCIAL": "OFFICE",
+    "HOTEL": "HOTEL",
+}
+
+
+def _loss_config_signature(config: StudyConfig) -> str:
+    """生成损失评估输入配置签名，避免复用旧构件数量对应的缓存结果。"""
+
+    payload = {
+        "building": {
+            "occupancy": config.building.occupancy,
+            "story_area_m2": config.building.story_area_m2,
+            "replacement_cost_usd": config.building.replacement_cost_usd,
+            "replacement_time_days": config.building.replacement_time_days,
+        },
+        "loss": {
+            "collapse_drift_ratio": config.loss.collapse_drift_ratio,
+            "irreparable_residual_drift_ratio": config.loss.irreparable_residual_drift_ratio,
+            "angle_cost_factor_scenarios": config.loss.angle_cost_factor_scenarios,
+            "samples_per_case": config.loss.samples_per_case,
+        },
+        "components": {
+            system: [
+                {
+                    "id": component.component_id,
+                    "location": component.location,
+                    "direction": component.direction,
+                    "quantity": component.quantity,
+                    "units": component.units,
+                }
+                for component in component_inventory(config, system)
+            ]
+            for system in config.systems
+        },
+    }
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _mdof_occupancy(config: StudyConfig) -> str:
+    """把项目用途代码映射到 NormQtyPact / MDOFModel 可识别的用途名称。"""
+
+    key = config.building.occupancy.upper()
+    return OCCUPANCY_TO_MDOF.get(key, key)
+
+
+def _expand_component_locations(location: str, config: StudyConfig) -> list[str]:
+    """展开 pelicun 构件位置字符串，保证传入 MDOFModel 的结构构件逐层列出。"""
+
+    text = str(location)
+    if "--" not in text:
+        return [text]
+    start, end = [int(value) for value in text.split("--", maxsplit=1)]
+    end = min(end, config.num_stories)
+    return [str(story) for story in range(start, end + 1)]
+
+
+def _structural_cmp_for_mdof(config: StudyConfig, system: str) -> pd.DataFrame:
+    """生成 MDOFModel ``PelicunLossAssessment`` 需要的结构构件表。
+
+    非结构构件由 MDOFModel 内部调用 NormQtyPact 自动生成；这里仅传入
+    FEMA P-58 数据库已有的结构构件，不包含易损性、费用或工期参数。
+    """
+
+    cmp_ids: list[str] = []
+    locs: list[str] = []
+    dirs: list[str] = []
+    qtys: list[float] = []
+    units: list[str] = []
+    for component in component_inventory(config, system):
+        if component.category != "structural":
+            continue
+        for loc in _expand_component_locations(component.location, config):
+            cmp_ids.append(component.component_id)
+            locs.append(loc)
+            dirs.append(component.direction)
+            qtys.append(float(component.quantity))
+            units.append(component.units)
+    return PelicunLossAssessment.make_struct_cmp(cmp_ids, locs, dirs, qtys, units)
+
+
+def _system_ida_csv(ida: pd.DataFrame, system: str, output_dir: Path) -> Path:
+    """把单个结构体系的 IDA 结果写成 MDOFModel 损失模块可直接读取的 CSV。"""
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "IDA_results.csv"
+    ida.loc[ida["system"] == system].to_csv(path, index=False, encoding="utf-8-sig")
+    return path
+
+
+def _collapse_info(config: StudyConfig, ida_csv: Path, output_dir: Path) -> tuple[Path, float | None, float]:
+    """基于 MDOFModel CollapseAnalysis 拟合倒塌易损性并筛除倒塌记录。"""
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    collapse = Collapse.CollapseAnalysis(
+        ida_csv,
+        collapse_drift_limit=config.loss.collapse_drift_ratio,
+    )
+    try:
+        fit = collapse.fit_collapse_fragility(fig_path=str(output_dir / "collapse_fragility.jpg"))
+        collapse_median = float(fit["median"])
+        collapse_logstd = float(fit["logstd"])
+    except Exception:
+        # 若快速测试数据中没有足够倒塌点，pelicun 仍可先不启用倒塌易损性继续计算。
+        collapse_median = None
+        collapse_logstd = 0.4
+
+    filtered = collapse.filter_collapse()
+    if filtered.empty:
+        original = pd.read_csv(ida_csv)
+        filtered = original.loc[original["Iffinish"].astype(bool)].reset_index(drop=True)
+    filtered_csv = output_dir / "IDA_results_filtered.csv"
+    filtered.to_csv(filtered_csv, index=False, encoding="utf-8-sig")
+    return filtered_csv, collapse_median, collapse_logstd
+
+
+def _find_loss_column(aggregate: pd.DataFrame, key: str):
+    """调用 MDOFModel 提供的聚合损失列名查找逻辑。"""
+
+    return PelicunLossAssessment._find_col(aggregate, key)
+
+
+def _custom_angle_samples(
+    config: StudyConfig,
+    ida_group: pd.DataFrame,
+    sample_count: int,
+    factor: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """生成可更换角钢构件的附加修复费用和时间样本。
+
+    MDOFModel 当前通用封装器只输出楼层 EDP；角钢铰转角在本项目中暂用
+    ``max_hinge_rotation`` 列提供的需求代理。后续若在 MDOFModel wrapper 中
+    增加角钢铰 recorder，本函数可直接改为使用真实铰转角。
+    """
+
+    if sample_count <= 0 or ida_group.empty:
+        return np.zeros(sample_count), np.zeros(sample_count)
+
+    model = custom_angle_model(factor)
+    demands = ida_group.get("max_hinge_rotation", ida_group["max_pid"]).to_numpy(dtype=float)
+    total_quantity = custom_angle_total_quantity(config)
+    costs = np.zeros(sample_count, dtype=float)
+    times = np.zeros(sample_count, dtype=float)
+
+    for sample_index in range(sample_count):
+        demand = max(float(demands[sample_index % len(demands)]), 1.0e-8)
+        p_ge = [
+            float(norm.cdf((np.log(demand) - np.log(theta)) / model.beta))
+            for theta in model.limit_states
+        ]
+        probabilities = np.array(
+            [
+                1.0 - p_ge[0],
+                p_ge[0] - p_ge[1],
+                p_ge[1] - p_ge[2],
+                p_ge[2],
+            ],
+            dtype=float,
+        )
+        probabilities = np.clip(probabilities, 0.0, 1.0)
+        probabilities = probabilities / probabilities.sum() if probabilities.sum() > 0 else np.array([1, 0, 0, 0])
+        damage_state = int(rng.choice(np.arange(4), p=probabilities))
+        if damage_state == 0:
+            continue
+        cost_median = model.base_cost_usd[damage_state - 1] * total_quantity
+        time_median = model.base_time_days[damage_state - 1] * total_quantity
+        costs[sample_index] = float(rng.lognormal(np.log(cost_median), 0.30))
+        times[sample_index] = float(rng.lognormal(np.log(time_median), 0.40))
+    return costs, times
+
+
+def _aggregate_to_loss_rows(
+    config: StudyConfig,
+    aggregate: pd.DataFrame,
+    system: str,
+    im_value: float,
+    factor: float,
+    source_record_count: int,
+    ida_group: pd.DataFrame,
+    rng: np.random.Generator,
+) -> pd.DataFrame:
+    """把 MDOFModel 的 pelicun 聚合损失样本转换为项目统一损失表。"""
+
+    cost_col = _find_loss_column(aggregate, "Cost")
+    time_col = _find_loss_column(aggregate, "Time")
+    base_cost = aggregate[cost_col].to_numpy(dtype=float) if cost_col is not None else np.zeros(len(aggregate))
+    base_time = aggregate[time_col].to_numpy(dtype=float) if time_col is not None else np.zeros(len(aggregate))
+
+    angle_cost = np.zeros(len(aggregate), dtype=float)
+    angle_time = np.zeros(len(aggregate), dtype=float)
+    if system == "angle_mrf":
+        angle_cost, angle_time = _custom_angle_samples(config, ida_group, len(aggregate), factor, rng)
+
+    total_cost = base_cost + angle_cost
+    total_time = base_time + angle_time
+    rows = []
+    for sample_index, (cost, time) in enumerate(zip(total_cost, total_time)):
+        recovery_time = min(config.building.replacement_time_days, float(time) * 1.35)
+        rows.append(
+            {
+                "system": system,
+                "record": f"pelicun_sample_{sample_index:04d}",
+                "IM_g": float(im_value),
+                "angle_cost_factor": float(factor),
+                "collapse": False,
+                "irreparable": False,
+                "repair_cost_total_usd": float(cost),
+                "repair_time_days": float(time),
+                "repair_time_sequential_days": float(time),
+                "recovery_time_days": recovery_time,
+                "loss_ratio": min(1.0, float(cost) / config.building.replacement_cost_usd),
+                "source_record_count": int(source_record_count),
+                "loss_backend": "MDOFModel.PelicunLossAssessment",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _replacement_loss_rows(
+    config: StudyConfig,
+    system: str,
+    im_value: float,
+    factor: float,
+    sample_count: int,
+    source_record_count: int,
+) -> pd.DataFrame:
+    """当某一强度层全部倒塌或无可用 EDP 时，生成替换状态损失样本。"""
+
+    rows = []
+    for sample_index in range(sample_count):
+        rows.append(
+            {
+                "system": system,
+                "record": f"replacement_sample_{sample_index:04d}",
+                "IM_g": float(im_value),
+                "angle_cost_factor": float(factor),
+                "collapse": True,
+                "irreparable": True,
+                "repair_cost_total_usd": config.building.replacement_cost_usd,
+                "repair_time_days": config.building.replacement_time_days,
+                "repair_time_sequential_days": config.building.replacement_time_days,
+                "recovery_time_days": config.building.replacement_time_days,
+                "loss_ratio": 1.0,
+                "source_record_count": int(source_record_count),
+                "loss_backend": "replacement",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _run_system_loss(config: StudyConfig, ida: pd.DataFrame, system: str) -> list[pd.DataFrame]:
+    """对单个结构体系逐 IM 调用 MDOFModel 的 pelicun 损失评估。"""
+
+    output_root = project_root() / "tmp" / "mdof_pelicun" / system
+    ida_csv = _system_ida_csv(ida, system, output_root)
+    filtered_csv, collapse_median, collapse_logstd = _collapse_info(config, ida_csv, output_root)
+    filtered = pd.read_csv(filtered_csv)
+    if filtered.empty:
+        return []
+
+    assessment = PelicunLossAssessment(
+        NumOfStories=config.num_stories,
+        FloorArea_sqft=config.building.story_area_m2 * M2_TO_FT2,
+        OccupancyType=_mdof_occupancy(config),
+        SampleSize=config.loss.samples_per_case,
+        Seed=config.loss.rng_seed,
+        IrreparableMedian=config.loss.irreparable_residual_drift_ratio,
+    )
+    struct_cmp = _structural_cmp_for_mdof(config, system)
+    frames: list[pd.DataFrame] = []
+    rng = np.random.default_rng(config.loss.rng_seed)
+
+    for im_value in sorted(ida.loc[ida["system"] == system, "IM_g"].astype(float).unique()):
+        ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
+        if ida_group.empty:
+            continue
+        factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
+        try:
+            safe_im = f"{float(im_value):.3f}".replace(".", "p")
+            results = assessment.LossAssessment(
+                IdaCsv=filtered_csv,
+                ImLevel=float(im_value),
+                StructuralCmp=struct_cmp,
+                ReplacementCost=config.building.replacement_cost_usd,
+                ReplacementTime=config.building.replacement_time_days,
+                CollapseMedian=collapse_median,
+                CollapseLogStd=collapse_logstd,
+                OutputDir=str(output_root / f"IM_{safe_im}g"),
+            )
+            aggregate = results["AggLoss"]
+        except Exception:
+            aggregate = pd.DataFrame()
+
+        for factor in factors:
+            if aggregate.empty:
+                frames.append(
+                    _replacement_loss_rows(
+                        config,
+                        system,
+                        float(im_value),
+                        float(factor),
+                        config.loss.samples_per_case,
+                        len(ida_group),
+                    )
+                )
+            else:
+                frames.append(
+                    _aggregate_to_loss_rows(
+                        config,
+                        aggregate,
+                        system,
+                        float(im_value),
+                        float(factor),
+                        len(ida_group),
+                        ida_group,
+                        rng,
+                    )
+                )
+    return frames
+
+
+def _expected_loss_case_index(config: StudyConfig, ida: pd.DataFrame) -> pd.MultiIndex:
+    """根据当前 IDA 结果生成损失评估应覆盖的工况索引。"""
+
+    rows: list[tuple[str, float, float]] = []
+    if ida.empty or "system" not in ida.columns or "IM_g" not in ida.columns:
+        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "IM_g"])
+    for system in config.systems:
+        system_ida = ida.loc[ida["system"] == system]
+        if system_ida.empty:
+            continue
+        factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
+        im_values = sorted(system_ida["IM_g"].astype(float).round(8).unique())
+        for factor in factors:
+            for im_value in im_values:
+                rows.append((system, round(float(factor), 8), round(float(im_value), 8)))
+    return pd.MultiIndex.from_tuples(rows, names=["system", "angle_cost_factor", "IM_g"])
+
+
+def loss_results_are_complete(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> bool:
+    """检查已有损失结果是否完整覆盖当前 IDA、体系和费用情景。
+
+    只有当文件存在、列完整、覆盖所有预期 ``system-IM-angle_cost_factor`` 组合，且每个组合
+    的样本数不小于当前配置值时，才认为损失结果可以直接复用。
+    """
+
+    if not loss_path.exists():
+        return False
+    required = {
+        "system",
+        "IM_g",
+        "angle_cost_factor",
+        "repair_cost_total_usd",
+        "repair_time_days",
+        "recovery_time_days",
+        "loss_ratio",
+        "loss_config_signature",
+    }
+    try:
+        loss = pd.read_csv(loss_path)
+    except Exception:
+        return False
+    if loss.empty or not required.issubset(loss.columns):
+        return False
+    if set(loss["loss_config_signature"].astype(str)) != {_loss_config_signature(config)}:
+        return False
+
+    expected = _expected_loss_case_index(config, ida)
+    if len(expected) == 0:
+        return False
+    observed = loss.copy()
+    observed["IM_g"] = observed["IM_g"].astype(float).round(8)
+    observed["angle_cost_factor"] = observed["angle_cost_factor"].astype(float).round(8)
+    counts = observed.groupby(["system", "angle_cost_factor", "IM_g"]).size()
+    missing = expected.difference(counts.index)
+    if len(missing) > 0:
+        return False
+    return bool((counts.reindex(expected) >= config.loss.samples_per_case).all())
+
+
+def run_loss_assessment(config: StudyConfig, edp: pd.DataFrame) -> pd.DataFrame:
+    """对 IDA EDP 结果执行 FEMA P-58 构件级损失评估。
+
+    本函数参考 MDOFModel 的 ``Example6_GeneralModel_PelicunLoss_AutoCmp``：
+    先用 ``CollapseAnalysis`` 处理 IDA 结果，再把过滤后的 IDA CSV 交给
+    ``PelicunLossAssessment.LossAssessment``。标准构件参数由 pelicun 数据库提供；
+    仅自定义可更换角钢构件在本项目中单独追加费用和工期样本。
+    """
+
+    validate_standard_component_ids(config)
+    frames: list[pd.DataFrame] = []
+    for system in config.systems:
+        frames.extend(_run_system_loss(config, edp, system))
+    loss = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if not loss.empty:
+        loss["loss_config_signature"] = _loss_config_signature(config)
+    return loss

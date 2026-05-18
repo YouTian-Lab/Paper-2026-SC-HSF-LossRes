@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: angle-frame-resilience
+Version: 0.1.0
+Summary: Seismic loss and resilience workflow for replaceable angle MRF and conventional MRF.
+Requires-Python: >=3.10
+Requires-Dist: numpy
+Requires-Dist: pandas
+Requires-Dist: matplotlib
+Requires-Dist: scipy
+Requires-Dist: openseespy
+Requires-Dist: MDOFModel
+Provides-Extra: pelicun
+Requires-Dist: pelicun>=3.3; extra == "pelicun"

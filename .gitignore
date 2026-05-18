@@ -1,0 +1,17 @@
+.venv/
+tmp/
+results/
+figures/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.egg-info/
+
+context/
+FEM - He/
+FEMpy/
+
