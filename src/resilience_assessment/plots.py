@@ -27,7 +27,7 @@ from .utils import project_root
 CM_TO_INCH = 1.0 / 2.54
 DEFAULT_FIGURE_SIZE_CM = (10.0, 8.0)
 DEFAULT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in DEFAULT_FIGURE_SIZE_CM)
-WIDE_FIGURE_SIZE_CM = (12.0, 8.0)
+WIDE_FIGURE_SIZE_CM = (16.0, 8.0)
 WIDE_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in WIDE_FIGURE_SIZE_CM)
 DEFAULT_FONT_SIZE_PT = 10
 
@@ -52,6 +52,12 @@ LOSS_STACK_COLUMNS = [
     ("replacement_cost_collapse_usd", "Collapse replacement", BASE_COLORS["purple"]),
     ("replacement_cost_irreparable_usd", "Irreparable replacement", BASE_COLORS["green"]),
 ]
+TIME_STACK_COLUMNS = [
+    ("repair_time_structural_days", "Structural repair", BASE_COLORS["gold"]),
+    ("repair_time_nonstructural_days", "Nonstructural repair", BASE_COLORS["blue"]),
+    ("replacement_time_collapse_days", "Collapse replacement", BASE_COLORS["purple"]),
+    ("replacement_time_irreparable_days", "Irreparable replacement", BASE_COLORS["green"]),
+]
 LEGACY_FIGURE_NAMES = {
     "ida_curves.pdf",
     "ida_curves_mrf.pdf",
@@ -69,6 +75,9 @@ LEGACY_FIGURE_NAMES = {
     "6_repair_cost_exceedance.pdf",
     "7_mean_annual_loss.pdf",
     "8_resilience_index.pdf",
+    "11_repair_cost_exceedance.pdf",
+    "12_mean_annual_loss.pdf",
+    "13_resilience_index.pdf",
 }
 
 
@@ -166,8 +175,9 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         path = out / name
         if path.exists():
             path.unlink()
-    for path in out.glob("drift_profile_*.pdf"):
-        path.unlink()
+    for pattern in ("drift_profile_*.pdf", "14_drift_profile_*.pdf"):
+        for path in out.glob(pattern):
+            path.unlink()
 
 
 def _prepare_ida_data(ida: pd.DataFrame) -> pd.DataFrame:
@@ -501,6 +511,78 @@ def _add_probability_cdf_curves(
     return probability_ax, legend_handles
 
 
+def _external_legend(ax: plt.Axes, handles: list, *, anchor_x: float = 1.16) -> None:
+    """在图外右侧布置统一图例。"""
+
+    ax.legend(
+        handles=handles,
+        frameon=False,
+        ncol=1,
+        loc="upper left",
+        bbox_to_anchor=(anchor_x, 1.0),
+        fontsize=7.5,
+        handlelength=1.2,
+        handletextpad=0.35,
+        labelspacing=0.22,
+        borderaxespad=0.0,
+    )
+
+
+def _plot_mean_repair_time(
+    config: StudyConfig,
+    base: pd.DataFrame,
+    systems: list[str],
+    im_values: list[float],
+    out: Path,
+) -> None:
+    """绘制平均顺序维修时间组成图，并叠加倒塌和不可修复概率 CDF。"""
+
+    required = {"system", "IM_g", *[column for column, _, _ in TIME_STACK_COLUMNS]}
+    if not required.issubset(base.columns) or not im_values:
+        return
+    fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+    x = np.arange(len(im_values), dtype=float)
+    width = 0.34 if len(systems) > 1 else 0.48
+    offsets = np.linspace(-width / 2.0, width / 2.0, len(systems)) if len(systems) > 1 else np.array([0.0])
+    summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _ in TIME_STACK_COLUMNS]].mean()
+    for offset, system in zip(offsets, systems):
+        system_summary = summary[summary["system"] == system].set_index("IM_g")
+        positions = x + offset
+        bottom = np.zeros(len(im_values), dtype=float)
+        hatch = "///" if system == "angle_mrf" else ""
+        for column, _, color in TIME_STACK_COLUMNS:
+            values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values])
+            ax.bar(
+                positions,
+                values,
+                width=width,
+                bottom=bottom,
+                color=color,
+                edgecolor=_darken(color, 0.50),
+                linewidth=0.25,
+                hatch=hatch,
+            )
+            bottom = bottom + values
+    component_handles = [
+        Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=label)
+        for _, label, color in TIME_STACK_COLUMNS
+    ]
+    system_handles = [
+        Patch(facecolor="white", edgecolor="#555555", label=_system_label("mrf")),
+        Patch(facecolor="white", edgecolor="#555555", hatch="///", label=_system_label("angle_mrf")),
+    ]
+
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values])
+    ax.set_xlabel(r"$S_a(T_1)$ (g)")
+    ax.set_ylabel("Mean sequential repair time (days)")
+    _add_return_period_lines(ax, im_values)
+    fig.subplots_adjust(bottom=0.22, right=0.68)
+    _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
+    _external_legend(ax, component_handles + system_handles + probability_handles)
+    _save(fig, out / "11_mean_repair_time.pdf", tight_layout=False, bbox_inches="tight")
+
+
 def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
     """绘制平均修复费用和韧性指标图。"""
 
@@ -547,19 +629,9 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         _add_return_period_lines(ax, im_values)
         fig.subplots_adjust(bottom=0.22, right=0.68)
         _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
-        ax.legend(
-            handles=component_handles + system_handles + probability_handles,
-            frameon=False,
-            ncol=1,
-            loc="upper left",
-            bbox_to_anchor=(1.16, 1.0),
-            fontsize=7.5,
-            handlelength=1.2,
-            handletextpad=0.35,
-            labelspacing=0.22,
-            borderaxespad=0.0,
-        )
+        _external_legend(ax, component_handles + system_handles + probability_handles)
         _save(fig, out / "10_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
+        _plot_mean_repair_time(config, base, systems, im_values, out)
 
     if not resilience.empty:
         fig, ax = _subplots()
@@ -576,7 +648,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         ax.set_ylabel("Resilience index")
         ax.set_ylim(0.0, 1.02)
         ax.legend(frameon=False)
-        _save(fig, out / "13_resilience_index.pdf")
+        _save(fig, out / "14_resilience_index.pdf")
 
 
 def plot_risk(out: Path) -> None:
@@ -593,7 +665,7 @@ def plot_risk(out: Path) -> None:
             colors = [_system_color(system) for system in base["system"]]
             ax.bar([_system_label(system) for system in base["system"]], base["mean_annual_loss_usd"] / 1000.0, color=colors)
             ax.set_ylabel("Mean annual loss (kUSD)")
-            _save(fig, out / "12_mean_annual_loss.pdf")
+            _save(fig, out / "13_mean_annual_loss.pdf")
     if exc_path.exists():
         exc = pd.read_csv(exc_path)
         base = exc[exc["angle_cost_factor"] == 1.0]
@@ -610,7 +682,7 @@ def plot_risk(out: Path) -> None:
             ax.set_xlabel("Repair cost threshold (kUSD)")
             ax.set_ylabel("Annual frequency of exceedance")
             ax.legend(frameon=False)
-            _save(fig, out / "11_repair_cost_exceedance.pdf")
+            _save(fig, out / "12_repair_cost_exceedance.pdf")
 
 
 def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) -> None:
@@ -630,7 +702,7 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
         ax.set_ylabel("Story")
         ax.set_yticks(range(1, config.num_stories + 1))
         ax.legend(frameon=False)
-        _save(fig, out / f"14_drift_profile_{level}.pdf")
+        _save(fig, out / f"15_drift_profile_{level}.pdf")
 
 
 def create_design_level_figures(config: StudyConfig) -> None:

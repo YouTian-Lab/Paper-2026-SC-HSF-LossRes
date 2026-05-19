@@ -23,12 +23,18 @@ from .config import StudyConfig
 from .utils import project_root
 
 M2_TO_FT2 = 10.7639104167
-LOSS_RESULT_SCHEMA_VERSION = "replacement_override_v2"
+LOSS_RESULT_SCHEMA_VERSION = "time_breakdown_v3"
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",
     "replacement_cost_collapse_usd",
     "replacement_cost_irreparable_usd",
+)
+TIME_BREAKDOWN_COLUMNS = (
+    "repair_time_structural_days",
+    "repair_time_nonstructural_days",
+    "replacement_time_collapse_days",
+    "replacement_time_irreparable_days",
 )
 
 
@@ -181,12 +187,38 @@ def _read_numeric_pelicun_frame(path: Path, compression: str | None = None) -> p
     return frame.apply(pd.to_numeric, errors="coerce").fillna(0.0)
 
 
-def _cost_column_component_id(column: str) -> str:
+def _repair_dv_column_component_id(column: str, prefix: str) -> str:
     """从 pelicun 分组损失列名中提取构件 ID。"""
 
-    if not column.startswith("Cost-"):
+    marker = f"{prefix}-"
+    if not column.startswith(marker):
         return ""
-    return column.removeprefix("Cost-").split("-", maxsplit=1)[0]
+    return column.removeprefix(marker).split("-", maxsplit=1)[0]
+
+
+def _grouped_repair_columns(group: pd.DataFrame, prefix: str, structural_ids: set[str]) -> dict[str, list]:
+    """按结构、非结构和替换状态划分 pelicun 分组 DV 列。"""
+
+    dv_columns = [column for column in group.columns if str(column).startswith(f"{prefix}-")]
+    collapse_columns = [column for column in dv_columns if str(column).startswith(f"{prefix}-replacement-collapse")]
+    irreparable_columns = [column for column in dv_columns if str(column).startswith(f"{prefix}-replacement-irreparable")]
+    replacement_columns = set(collapse_columns + irreparable_columns)
+    structural_columns = [
+        column
+        for column in dv_columns
+        if column not in replacement_columns and _repair_dv_column_component_id(str(column), prefix) in structural_ids
+    ]
+    nonstructural_columns = [
+        column
+        for column in dv_columns
+        if column not in replacement_columns and _repair_dv_column_component_id(str(column), prefix) not in structural_ids
+    ]
+    return {
+        "structural": structural_columns,
+        "nonstructural": nonstructural_columns,
+        "replacement_collapse": collapse_columns,
+        "replacement_irreparable": irreparable_columns,
+    }
 
 
 def _explicit_structural_component_ids(config: StudyConfig, system: str) -> set[str]:
@@ -199,8 +231,8 @@ def _explicit_structural_component_ids(config: StudyConfig, system: str) -> set[
     }
 
 
-def _pelicun_cost_breakdown(config: StudyConfig, system: str, output_dir: Path, sample_count: int) -> dict[str, np.ndarray]:
-    """从 MDOFModel/pelicun 分组输出中提取结构、非结构和替换费用样本。"""
+def _pelicun_repair_breakdown(config: StudyConfig, system: str, output_dir: Path, sample_count: int) -> dict[str, np.ndarray]:
+    """从 MDOFModel/pelicun 分组输出中提取费用和顺序时间拆分样本。"""
 
     zeros = np.zeros(sample_count, dtype=float)
     result = {
@@ -208,34 +240,24 @@ def _pelicun_cost_breakdown(config: StudyConfig, system: str, output_dir: Path, 
         "nonstructural": zeros.copy(),
         "replacement_collapse": zeros.copy(),
         "replacement_irreparable": zeros.copy(),
+        "time_structural": zeros.copy(),
+        "time_nonstructural": zeros.copy(),
+        "time_replacement_collapse": zeros.copy(),
+        "time_replacement_irreparable": zeros.copy(),
         "collapse": zeros.astype(bool),
         "irreparable": zeros.astype(bool),
     }
     group = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_grp.zip", compression="zip")
     if not group.empty:
-        cost_columns = [column for column in group.columns if str(column).startswith("Cost-")]
-        collapse_columns = [column for column in cost_columns if str(column).startswith("Cost-replacement-collapse")]
-        irreparable_columns = [column for column in cost_columns if str(column).startswith("Cost-replacement-irreparable")]
-        replacement_columns = set(collapse_columns + irreparable_columns)
         structural_ids = _explicit_structural_component_ids(config, system)
-        structural_columns = [
-            column
-            for column in cost_columns
-            if column not in replacement_columns and _cost_column_component_id(str(column)) in structural_ids
-        ]
-        nonstructural_columns = [
-            column
-            for column in cost_columns
-            if column not in replacement_columns and _cost_column_component_id(str(column)) not in structural_ids
-        ]
-        if structural_columns:
-            result["structural"] = _fit_sample_array(group[structural_columns].sum(axis=1), sample_count)
-        if nonstructural_columns:
-            result["nonstructural"] = _fit_sample_array(group[nonstructural_columns].sum(axis=1), sample_count)
-        if collapse_columns:
-            result["replacement_collapse"] = _fit_sample_array(group[collapse_columns].sum(axis=1), sample_count)
-        if irreparable_columns:
-            result["replacement_irreparable"] = _fit_sample_array(group[irreparable_columns].sum(axis=1), sample_count)
+        cost_groups = _grouped_repair_columns(group, "Cost", structural_ids)
+        time_groups = _grouped_repair_columns(group, "Time", structural_ids)
+        for key, columns in cost_groups.items():
+            if columns:
+                result[key] = _fit_sample_array(group[columns].sum(axis=1), sample_count)
+        for key, columns in time_groups.items():
+            if columns:
+                result[f"time_{key}"] = _fit_sample_array(group[columns].sum(axis=1), sample_count)
 
     summary = _read_numeric_pelicun_frame(output_dir / "output" / "DL_summary.csv")
     if not summary.empty:
@@ -311,12 +333,35 @@ def _aggregate_to_loss_rows(
 
     cost_col = _find_loss_column(aggregate, "Cost")
     time_col = _find_loss_column(aggregate, "Time")
+    time_parallel_col = next(
+        (column for column in aggregate.columns if "time" in str(column).lower() and "parallel" in str(column).lower()),
+        None,
+    )
+    time_sequential_col = next(
+        (column for column in aggregate.columns if "time" in str(column).lower() and "sequential" in str(column).lower()),
+        None,
+    )
     base_cost = aggregate[cost_col].to_numpy(dtype=float) if cost_col is not None else np.zeros(len(aggregate))
-    base_time = aggregate[time_col].to_numpy(dtype=float) if time_col is not None else np.zeros(len(aggregate))
+    base_parallel_time = (
+        aggregate[time_parallel_col].to_numpy(dtype=float)
+        if time_parallel_col is not None
+        else aggregate[time_col].to_numpy(dtype=float)
+        if time_col is not None
+        else np.zeros(len(aggregate))
+    )
+    base_sequential_time = (
+        aggregate[time_sequential_col].to_numpy(dtype=float)
+        if time_sequential_col is not None
+        else aggregate[time_col].to_numpy(dtype=float)
+        if time_col is not None
+        else np.zeros(len(aggregate))
+    )
 
-    breakdown = _pelicun_cost_breakdown(config, system, output_dir, len(aggregate))
+    breakdown = _pelicun_repair_breakdown(config, system, output_dir, len(aggregate))
     replacement_collapse_cost = breakdown["replacement_collapse"].copy()
     replacement_irreparable_cost = breakdown["replacement_irreparable"].copy()
+    replacement_collapse_time = breakdown["time_replacement_collapse"].copy()
+    replacement_irreparable_time = breakdown["time_replacement_irreparable"].copy()
     collapse_flag = breakdown["collapse"].astype(bool)
     irreparable_flag = breakdown["irreparable"].astype(bool)
     replacement_mask = (
@@ -335,14 +380,18 @@ def _aggregate_to_loss_rows(
         angle_time[replacement_mask] = 0.0
 
     structural_cost = breakdown["structural"].copy() + angle_cost
-    nonstructural_cost = breakdown["nonstructural"]
+    nonstructural_cost = breakdown["nonstructural"].copy()
+    structural_time = breakdown["time_structural"].copy() + angle_time
+    nonstructural_time = breakdown["time_nonstructural"].copy()
     total_cost = base_cost + angle_cost
-    total_time = base_time + angle_time
+    total_parallel_time = base_parallel_time + angle_time
+    total_sequential_time = base_sequential_time + angle_time
 
     # pelicun 在重建样本中以 replacement DV 代表总损失；此时结构和非结构维修分项不应再参与堆叠。
     structural_cost[replacement_mask] = 0.0
-    nonstructural_cost = nonstructural_cost.copy()
     nonstructural_cost[replacement_mask] = 0.0
+    structural_time[replacement_mask] = 0.0
+    nonstructural_time[replacement_mask] = 0.0
 
     replacement_total = replacement_collapse_cost + replacement_irreparable_cost
     replacement_residual = total_cost - replacement_total
@@ -350,6 +399,10 @@ def _aggregate_to_loss_rows(
     irreparable_like = replacement_mask & ~collapse_like
     replacement_collapse_cost[collapse_like] += replacement_residual[collapse_like]
     replacement_irreparable_cost[irreparable_like] += replacement_residual[irreparable_like]
+    replacement_time_total = replacement_collapse_time + replacement_irreparable_time
+    replacement_time_residual = total_sequential_time - replacement_time_total
+    replacement_collapse_time[collapse_like] += replacement_time_residual[collapse_like]
+    replacement_irreparable_time[irreparable_like] += replacement_time_residual[irreparable_like]
 
     repair_mask = ~replacement_mask
     repair_residual = total_cost - (
@@ -357,9 +410,16 @@ def _aggregate_to_loss_rows(
     )
     nonstructural_cost[repair_mask] = nonstructural_cost[repair_mask] + repair_residual[repair_mask]
     nonstructural_cost[np.abs(nonstructural_cost) < 1.0e-6] = 0.0
+    repair_time_residual = total_sequential_time - (
+        structural_time + nonstructural_time + replacement_collapse_time + replacement_irreparable_time
+    )
+    nonstructural_time[repair_mask] = nonstructural_time[repair_mask] + repair_time_residual[repair_mask]
+    nonstructural_time[np.abs(nonstructural_time) < 1.0e-6] = 0.0
     rows = []
-    for sample_index, (cost, time) in enumerate(zip(total_cost, total_time)):
-        recovery_time = min(config.building.replacement_time_days, float(time) * 1.35)
+    for sample_index, (cost, parallel_time, sequential_time) in enumerate(
+        zip(total_cost, total_parallel_time, total_sequential_time)
+    ):
+        recovery_time = min(config.building.replacement_time_days, float(parallel_time) * 1.35)
         rows.append(
             {
                 "system": system,
@@ -373,8 +433,12 @@ def _aggregate_to_loss_rows(
                 "repair_cost_nonstructural_usd": float(nonstructural_cost[sample_index]),
                 "replacement_cost_collapse_usd": float(replacement_collapse_cost[sample_index]),
                 "replacement_cost_irreparable_usd": float(replacement_irreparable_cost[sample_index]),
-                "repair_time_days": float(time),
-                "repair_time_sequential_days": float(time),
+                "repair_time_days": float(parallel_time),
+                "repair_time_sequential_days": float(sequential_time),
+                "repair_time_structural_days": float(structural_time[sample_index]),
+                "repair_time_nonstructural_days": float(nonstructural_time[sample_index]),
+                "replacement_time_collapse_days": float(replacement_collapse_time[sample_index]),
+                "replacement_time_irreparable_days": float(replacement_irreparable_time[sample_index]),
                 "recovery_time_days": recovery_time,
                 "loss_ratio": min(1.0, float(cost) / config.building.replacement_cost_usd),
                 "source_record_count": int(source_record_count),
@@ -411,6 +475,10 @@ def _replacement_loss_rows(
                 "replacement_cost_irreparable_usd": 0.0,
                 "repair_time_days": config.building.replacement_time_days,
                 "repair_time_sequential_days": config.building.replacement_time_days,
+                "repair_time_structural_days": 0.0,
+                "repair_time_nonstructural_days": 0.0,
+                "replacement_time_collapse_days": config.building.replacement_time_days,
+                "replacement_time_irreparable_days": 0.0,
                 "recovery_time_days": config.building.replacement_time_days,
                 "loss_ratio": 1.0,
                 "source_record_count": int(source_record_count),
@@ -529,6 +597,7 @@ def loss_results_are_complete(config: StudyConfig, ida: pd.DataFrame, loss_path:
         "loss_ratio",
         "loss_config_signature",
         *LOSS_BREAKDOWN_COLUMNS,
+        *TIME_BREAKDOWN_COLUMNS,
     }
     try:
         loss = pd.read_csv(loss_path)
