@@ -124,6 +124,41 @@ def column_base_components() -> list[PelicunComponent]:
     ]
 
 
+def angle_mrf_conventional_connection_components(config: StudyConfig) -> list[PelicunComponent]:
+    """返回角钢体系中仍保留的常规梁柱节点数量。"""
+
+    stories = _story_range(config)
+    one_side_connections = 2.0 * FRAME_COUNT_PER_DIRECTION
+    two_side_connections = 1.0 * FRAME_COUNT_PER_DIRECTION
+    components: list[PelicunComponent] = []
+    for direction in DIRECTIONS:
+        components.extend(
+            [
+                PelicunComponent(
+                    "B.10.35.021",
+                    "Retained post-Northridge welded steel moment connection, beam one side",
+                    "structural",
+                    "ea",
+                    stories,
+                    direction,
+                    one_side_connections,
+                    "Angle-MRF retains two one-sided conventional beam-column joints per frame and floor.",
+                ),
+                PelicunComponent(
+                    "B.10.35.031",
+                    "Retained post-Northridge welded steel moment connection, beams both sides",
+                    "structural",
+                    "ea",
+                    stories,
+                    direction,
+                    two_side_connections,
+                    "Angle-MRF retains one two-sided conventional beam-column joint per frame and floor.",
+                ),
+            ]
+        )
+    return components
+
+
 def angle_components(config: StudyConfig) -> list[PelicunComponent]:
     """返回两个方向的自定义可更换角钢构件数量清单行。"""
 
@@ -153,7 +188,11 @@ def component_inventory(config: StudyConfig, system: str) -> list[PelicunCompone
     """生成指定结构体系的 pelicun 构件数量清单。"""
 
     if system == "angle_mrf":
-        return [*column_base_components(), *angle_components(config)]
+        return [
+            *column_base_components(),
+            *angle_mrf_conventional_connection_components(config),
+            *angle_components(config),
+        ]
     return standard_components(config)
 
 
