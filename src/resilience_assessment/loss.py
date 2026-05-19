@@ -23,7 +23,7 @@ from .config import StudyConfig
 from .utils import project_root
 
 M2_TO_FT2 = 10.7639104167
-LOSS_RESULT_SCHEMA_VERSION = "cost_breakdown_v1"
+LOSS_RESULT_SCHEMA_VERSION = "replacement_override_v2"
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",
@@ -314,20 +314,48 @@ def _aggregate_to_loss_rows(
     base_cost = aggregate[cost_col].to_numpy(dtype=float) if cost_col is not None else np.zeros(len(aggregate))
     base_time = aggregate[time_col].to_numpy(dtype=float) if time_col is not None else np.zeros(len(aggregate))
 
+    breakdown = _pelicun_cost_breakdown(config, system, output_dir, len(aggregate))
+    replacement_collapse_cost = breakdown["replacement_collapse"].copy()
+    replacement_irreparable_cost = breakdown["replacement_irreparable"].copy()
+    collapse_flag = breakdown["collapse"].astype(bool)
+    irreparable_flag = breakdown["irreparable"].astype(bool)
+    replacement_mask = (
+        collapse_flag
+        | irreparable_flag
+        | (replacement_collapse_cost > 0.0)
+        | (replacement_irreparable_cost > 0.0)
+    )
+
     angle_cost = np.zeros(len(aggregate), dtype=float)
     angle_time = np.zeros(len(aggregate), dtype=float)
     if system == "angle_mrf":
         angle_cost, angle_time = _custom_angle_samples(config, ida_group, len(aggregate), factor, rng)
+        # 若样本已经进入倒塌或不可修复重建，构件维修费用由重建费用覆盖，不再额外叠加角钢维修。
+        angle_cost[replacement_mask] = 0.0
+        angle_time[replacement_mask] = 0.0
 
-    breakdown = _pelicun_cost_breakdown(config, system, output_dir, len(aggregate))
-    structural_cost = breakdown["structural"] + angle_cost
+    structural_cost = breakdown["structural"].copy() + angle_cost
     nonstructural_cost = breakdown["nonstructural"]
-    replacement_collapse_cost = breakdown["replacement_collapse"]
-    replacement_irreparable_cost = breakdown["replacement_irreparable"]
     total_cost = base_cost + angle_cost
     total_time = base_time + angle_time
-    residual = total_cost - (structural_cost + nonstructural_cost + replacement_collapse_cost + replacement_irreparable_cost)
-    nonstructural_cost = nonstructural_cost + residual
+
+    # pelicun 在重建样本中以 replacement DV 代表总损失；此时结构和非结构维修分项不应再参与堆叠。
+    structural_cost[replacement_mask] = 0.0
+    nonstructural_cost = nonstructural_cost.copy()
+    nonstructural_cost[replacement_mask] = 0.0
+
+    replacement_total = replacement_collapse_cost + replacement_irreparable_cost
+    replacement_residual = total_cost - replacement_total
+    collapse_like = replacement_mask & (collapse_flag | (replacement_collapse_cost > 0.0))
+    irreparable_like = replacement_mask & ~collapse_like
+    replacement_collapse_cost[collapse_like] += replacement_residual[collapse_like]
+    replacement_irreparable_cost[irreparable_like] += replacement_residual[irreparable_like]
+
+    repair_mask = ~replacement_mask
+    repair_residual = total_cost - (
+        structural_cost + nonstructural_cost + replacement_collapse_cost + replacement_irreparable_cost
+    )
+    nonstructural_cost[repair_mask] = nonstructural_cost[repair_mask] + repair_residual[repair_mask]
     nonstructural_cost[np.abs(nonstructural_cost) < 1.0e-6] = 0.0
     rows = []
     for sample_index, (cost, time) in enumerate(zip(total_cost, total_time)):

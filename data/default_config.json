@@ -17,7 +17,7 @@
   "building": {
     "occupancy": "RES3",
     "story_area_m2": 432.0,
-    "replacement_cost_usd": 1250000.0,
+    "replacement_cost_usd": 5000000.0,
     "replacement_time_days": 1095.0
   },
   "loss": {
