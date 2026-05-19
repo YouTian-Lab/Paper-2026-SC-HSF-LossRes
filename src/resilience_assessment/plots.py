@@ -11,6 +11,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
@@ -21,6 +22,8 @@ from .utils import project_root
 CM_TO_INCH = 1.0 / 2.54
 DEFAULT_FIGURE_SIZE_CM = (10.0, 8.0)
 DEFAULT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in DEFAULT_FIGURE_SIZE_CM)
+WIDE_FIGURE_SIZE_CM = (12.0, 8.0)
+WIDE_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in WIDE_FIGURE_SIZE_CM)
 DEFAULT_FONT_SIZE_PT = 10
 
 BASE_COLORS = {
@@ -38,6 +41,12 @@ SYSTEM_LABELS = {
     "mrf": "Conventional MRF",
     "angle_mrf": "Replaceable-angle MRF",
 }
+LOSS_STACK_COLUMNS = [
+    ("repair_cost_structural_usd", "Structural repair", BASE_COLORS["gold"]),
+    ("repair_cost_nonstructural_usd", "Nonstructural repair", BASE_COLORS["blue"]),
+    ("replacement_cost_collapse_usd", "Collapse replacement", BASE_COLORS["purple"]),
+    ("replacement_cost_irreparable_usd", "Irreparable replacement", BASE_COLORS["green"]),
+]
 LEGACY_FIGURE_NAMES = {
     "ida_curves.pdf",
     "ida_curves_mrf.pdf",
@@ -235,25 +244,109 @@ def plot_hazard(out: Path) -> None:
     _save(fig, out / "9_hazard_curve.pdf")
 
 
+def _bar_axis_position(sa: float, im_values: list[float]) -> float:
+    """把连续 Sa 值映射到离散柱状图的横坐标位置。"""
+
+    values = np.asarray(im_values, dtype=float)
+    positions = np.arange(len(values), dtype=float)
+    if len(values) < 2:
+        return float(positions[0]) if len(values) else 0.0
+    if sa <= values[0]:
+        slope = (positions[1] - positions[0]) / (values[1] - values[0])
+        return float(positions[0] + (sa - values[0]) * slope)
+    if sa >= values[-1]:
+        slope = (positions[-1] - positions[-2]) / (values[-1] - values[-2])
+        return float(positions[-1] + (sa - values[-1]) * slope)
+    return float(np.interp(sa, values, positions))
+
+
+def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
+    """在维修损失柱状图中标出小震、中震和大震对应的 Sa 位置。"""
+
+    anchors_path = project_root() / "results" / "hazard_anchors.csv"
+    if not anchors_path.exists() or not im_values:
+        return
+    anchors = pd.read_csv(anchors_path)
+    if not {"sa_g", "annual_frequency"}.issubset(anchors.columns):
+        return
+    y_top = ax.get_ylim()[1]
+    for _, row in anchors.sort_values("sa_g").iterrows():
+        annual_frequency = float(row["annual_frequency"])
+        if annual_frequency <= 0.0:
+            continue
+        x_pos = _bar_axis_position(float(row["sa_g"]), im_values)
+        label = f"{int(round(1.0 / annual_frequency))}-year"
+        ax.axvline(x_pos, color="#777777", linestyle=(0, (3, 3)), linewidth=0.8, zorder=0)
+        ax.text(
+            x_pos,
+            -0.08,
+            label,
+            rotation=90,
+            ha="center",
+            va="top",
+            fontsize=7,
+            color="#666666",
+            transform=ax.get_xaxis_transform(),
+            clip_on=False,
+        )
+    ax.set_ylim(0.0, y_top)
+
+
 def plot_loss(loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
     """绘制平均修复费用和韧性指标图。"""
 
     _style()
     if not loss.empty:
-        fig, ax = _subplots()
+        fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
         base = loss[loss["angle_cost_factor"] == 1.0]
-        for system, group in base.groupby("system"):
-            summary = group.groupby("IM_g", as_index=False)["repair_cost_total_usd"].mean()
-            ax.plot(
-                summary["IM_g"],
-                summary["repair_cost_total_usd"] / 1000.0,
-                marker="o",
-                color=_system_color(system),
-                label=_system_label(system),
-            )
+        im_values = sorted(base["IM_g"].astype(float).unique())
+        systems = [system for system in ("mrf", "angle_mrf") if system in set(base["system"])]
+        x = np.arange(len(im_values), dtype=float)
+        width = 0.34 if len(systems) > 1 else 0.48
+        offsets = np.linspace(-width / 2.0, width / 2.0, len(systems)) if len(systems) > 1 else np.array([0.0])
+        summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _ in LOSS_STACK_COLUMNS]].mean()
+        for offset, system in zip(offsets, systems):
+            system_summary = summary[summary["system"] == system].set_index("IM_g")
+            positions = x + offset
+            bottom = np.zeros(len(im_values), dtype=float)
+            hatch = "///" if system == "angle_mrf" else ""
+            for column, _, color in LOSS_STACK_COLUMNS:
+                values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values]) / 1000.0
+                ax.bar(
+                    positions,
+                    values,
+                    width=width,
+                    bottom=bottom,
+                    color=color,
+                    edgecolor=_darken(color, 0.50),
+                    linewidth=0.25,
+                    hatch=hatch,
+                )
+                bottom = bottom + values
+        component_handles = [
+            Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=label)
+            for _, label, color in LOSS_STACK_COLUMNS
+        ]
+        system_handles = [
+            Patch(facecolor="white", edgecolor="#555555", label=_system_label("mrf")),
+            Patch(facecolor="white", edgecolor="#555555", hatch="///", label=_system_label("angle_mrf")),
+        ]
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values])
         ax.set_xlabel(r"$S_a(T_1)$ (g)")
         ax.set_ylabel("Mean repair cost (kUSD)")
-        ax.legend(frameon=False)
+        _add_return_period_lines(ax, im_values)
+        fig.subplots_adjust(bottom=0.22)
+        ax.legend(
+            handles=component_handles + system_handles,
+            frameon=False,
+            ncol=1,
+            loc="upper left",
+            fontsize=7,
+            handlelength=1.2,
+            labelspacing=0.25,
+            borderaxespad=0.25,
+        )
         _save(fig, out / "10_mean_repair_cost.pdf")
 
     if not resilience.empty:
