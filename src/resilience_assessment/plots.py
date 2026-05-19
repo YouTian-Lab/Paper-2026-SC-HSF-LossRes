@@ -11,9 +11,14 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
+from scipy.stats import norm
+
+from MDOFModel.analysis import Collapse
 
 from .config import StudyConfig
 from .utils import project_root
@@ -101,6 +106,12 @@ def _system_label(system: str) -> str:
     return SYSTEM_LABELS.get(system, system)
 
 
+def _short_system_label(system: str) -> str:
+    """返回紧凑图例中使用的结构体系英文简称。"""
+
+    return {"mrf": "MRF", "angle_mrf": "Angle MRF"}.get(system, system)
+
+
 def _style() -> None:
     """设置统一的论文绘图风格。"""
 
@@ -138,12 +149,13 @@ def _subplots() -> tuple[plt.Figure, plt.Axes]:
     return plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
 
 
-def _save(fig: plt.Figure, path: Path) -> None:
+def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None) -> None:
     """保存 PDF 图件并关闭 Matplotlib figure。"""
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
-    fig.savefig(path)
+    if tight_layout:
+        fig.tight_layout()
+    fig.savefig(path, bbox_inches=bbox_inches)
     plt.close(fig)
 
 
@@ -292,7 +304,204 @@ def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
     ax.set_ylim(0.0, y_top)
 
 
-def plot_loss(loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
+def _lognormal_probability(sa_values: np.ndarray, median: float, logstd: float) -> np.ndarray:
+    """按对数正态分布参数计算给定 Sa 下的超越概率。"""
+
+    safe_sa = np.maximum(np.asarray(sa_values, dtype=float), 1.0e-12)
+    if median <= 0.0 or logstd <= 0.0:
+        return np.zeros_like(safe_sa)
+    return norm.cdf((np.log(safe_sa) - np.log(float(median))) / float(logstd))
+
+
+def _fit_lognormal_probability(im_values: np.ndarray, event_counts: np.ndarray, sample_counts: np.ndarray) -> tuple[float, float] | None:
+    """用二项似然拟合事件概率的对数正态 CDF 参数。"""
+
+    im = np.asarray(im_values, dtype=float)
+    events = np.asarray(event_counts, dtype=float)
+    totals = np.asarray(sample_counts, dtype=float)
+    mask = (im > 0.0) & (totals > 0.0)
+    im = im[mask]
+    events = events[mask]
+    totals = totals[mask]
+    if len(im) < 3 or events.sum() <= 0.0:
+        return None
+
+    empirical = events / totals
+    clipped = np.clip(empirical, 0.02, 0.98)
+    median_guess = float(im[np.argmin(np.abs(clipped - 0.50))])
+
+    def negative_log_likelihood(params: np.ndarray) -> float:
+        ln_median, logstd = params
+        if logstd <= 0.02:
+            return np.inf
+        probability = norm.cdf((np.log(im) - ln_median) / logstd)
+        probability = np.clip(probability, 1.0e-10, 1.0 - 1.0e-10)
+        likelihood = events * np.log(probability) + (totals - events) * np.log(1.0 - probability)
+        return float(-np.sum(likelihood))
+
+    result = minimize(
+        negative_log_likelihood,
+        x0=np.array([np.log(median_guess), 0.45]),
+        method="Nelder-Mead",
+        options={"xatol": 1.0e-7, "fatol": 1.0e-7, "maxiter": 10000},
+    )
+    if not result.success and not np.isfinite(result.fun):
+        return None
+    median = float(np.exp(result.x[0]))
+    logstd = float(abs(result.x[1]))
+    if not np.isfinite(median) or not np.isfinite(logstd):
+        return None
+    return median, max(logstd, 0.02)
+
+
+def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFrame:
+    """读取或基于 IDA 结果拟合倒塌易损性参数表。"""
+
+    path = project_root() / "results" / "collapse_fragility_params.csv"
+    required = {"system", "median_g", "logstd"}
+    if path.exists():
+        try:
+            params = pd.read_csv(path)
+            if required.issubset(params.columns) and set(config.systems).issubset(set(params["system"])):
+                return params
+        except Exception:
+            pass
+
+    ida_path = project_root() / "results" / "ida_results.csv"
+    if not ida_path.exists():
+        return pd.DataFrame(columns=list(required))
+
+    ida = pd.read_csv(ida_path)
+    rows = []
+    fit_root = project_root() / "tmp" / "fragility_fit"
+    fit_root.mkdir(parents=True, exist_ok=True)
+    for system in config.systems:
+        system_ida = ida[ida["system"] == system]
+        if system_ida.empty:
+            continue
+        system_csv = fit_root / f"{system}_ida_results.csv"
+        system_ida.to_csv(system_csv, index=False, encoding="utf-8-sig")
+        try:
+            fit = Collapse.CollapseAnalysis(
+                system_csv,
+                collapse_drift_limit=config.loss.collapse_drift_ratio,
+            ).fit_collapse_fragility(fig_path=None)
+            rows.append(
+                {
+                    "system": system,
+                    "median_g": float(fit["median"]),
+                    "logstd": float(fit["logstd"]),
+                    "drift_limit": config.loss.collapse_drift_ratio,
+                }
+            )
+        except Exception:
+            continue
+
+    params = pd.DataFrame(rows)
+    if not params.empty:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        params.to_csv(path, index=False, encoding="utf-8-sig")
+    return params
+
+
+def _fit_irreparable_fragility(loss: pd.DataFrame, out: Path) -> pd.DataFrame:
+    """由损失样本中不可修复概率拟合对数正态 CDF 参数表。"""
+
+    base = loss[loss["angle_cost_factor"] == 1.0]
+    rows = []
+    for system, group in base.groupby("system"):
+        grouped = group.groupby("IM_g").agg(
+            event_count=("irreparable", "sum"),
+            sample_count=("irreparable", "size"),
+        )
+        fit = _fit_lognormal_probability(
+            grouped.index.to_numpy(dtype=float),
+            grouped["event_count"].to_numpy(dtype=float),
+            grouped["sample_count"].to_numpy(dtype=float),
+        )
+        if fit is None:
+            continue
+        rows.append(
+            {
+                "system": system,
+                "median_g": fit[0],
+                "logstd": fit[1],
+                "source": "loss_results.irreparable",
+            }
+        )
+    params = pd.DataFrame(rows)
+    if not params.empty:
+        path = project_root() / "results" / "irreparable_fragility_params.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        params.to_csv(path, index=False, encoding="utf-8-sig")
+    return params
+
+
+def _add_probability_cdf_curves(
+    fig: plt.Figure,
+    ax: plt.Axes,
+    config: StudyConfig,
+    loss: pd.DataFrame,
+    systems: list[str],
+    im_values: list[float],
+    out: Path,
+) -> tuple[plt.Axes, list[Line2D]]:
+    """在损失柱状图右轴叠加倒塌和不可修复概率 CDF 曲线。"""
+
+    probability_ax = ax.twinx()
+    probability_ax.set_ylabel("Probability")
+    probability_ax.set_ylim(0.0, 1.02)
+    probability_ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
+    probability_ax.tick_params(axis="y", direction="in")
+
+    if not im_values:
+        return probability_ax, []
+
+    min_sa = max(0.01, min(im_values) * 0.60)
+    max_sa = max(im_values) * 1.08
+    sa_grid = np.linspace(min_sa, max_sa, 240)
+    x_grid = [_bar_axis_position(sa, im_values) for sa in sa_grid]
+    collapse_params = _load_or_fit_collapse_fragility(config, out)
+    irreparable_params = _fit_irreparable_fragility(loss, out)
+    legend_handles: list[Line2D] = []
+
+    for system in systems:
+        color = _darken(_system_color(system), 0.35)
+        collapse_row = collapse_params[collapse_params["system"] == system]
+        if not collapse_row.empty:
+            median = float(collapse_row.iloc[0]["median_g"])
+            logstd = float(collapse_row.iloc[0]["logstd"])
+            probability_ax.plot(
+                x_grid,
+                _lognormal_probability(sa_grid, median, logstd),
+                color=color,
+                linewidth=1.0,
+                linestyle="-",
+                zorder=5,
+            )
+        irreparable_row = irreparable_params[irreparable_params["system"] == system]
+        if not irreparable_row.empty:
+            median = float(irreparable_row.iloc[0]["median_g"])
+            logstd = float(irreparable_row.iloc[0]["logstd"])
+            probability_ax.plot(
+                x_grid,
+                _lognormal_probability(sa_grid, median, logstd),
+                color=color,
+                linewidth=1.0,
+                linestyle="--",
+                zorder=5,
+            )
+        legend_handles.extend(
+            [
+                Line2D([0], [0], color=color, linewidth=1.0, linestyle="-", label=f"{_short_system_label(system)} collapse CDF"),
+                Line2D([0], [0], color=color, linewidth=1.0, linestyle="--", label=f"{_short_system_label(system)} irreparable CDF"),
+            ]
+        )
+    fig.canvas.draw_idle()
+    return probability_ax, legend_handles
+
+
+def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
     """绘制平均修复费用和韧性指标图。"""
 
     _style()
@@ -336,18 +545,21 @@ def plot_loss(loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
         ax.set_xlabel(r"$S_a(T_1)$ (g)")
         ax.set_ylabel("Mean repair cost (kUSD)")
         _add_return_period_lines(ax, im_values)
-        fig.subplots_adjust(bottom=0.22)
+        fig.subplots_adjust(bottom=0.22, right=0.68)
+        _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
         ax.legend(
-            handles=component_handles + system_handles,
+            handles=component_handles + system_handles + probability_handles,
             frameon=False,
             ncol=1,
             loc="upper left",
-            fontsize=7,
+            bbox_to_anchor=(1.16, 1.0),
+            fontsize=7.5,
             handlelength=1.2,
-            labelspacing=0.25,
-            borderaxespad=0.25,
+            handletextpad=0.35,
+            labelspacing=0.22,
+            borderaxespad=0.0,
         )
-        _save(fig, out / "10_mean_repair_cost.pdf")
+        _save(fig, out / "10_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
 
     if not resilience.empty:
         fig, ax = _subplots()
@@ -445,5 +657,5 @@ def create_all_figures(config: StudyConfig) -> None:
         plot_ida(pd.read_csv(ida_path), out)
     plot_hazard(out)
     if loss_path.exists() and resilience_path.exists():
-        plot_loss(pd.read_csv(loss_path), pd.read_csv(resilience_path), out)
+        plot_loss(config, pd.read_csv(loss_path), pd.read_csv(resilience_path), out)
     plot_risk(out)
