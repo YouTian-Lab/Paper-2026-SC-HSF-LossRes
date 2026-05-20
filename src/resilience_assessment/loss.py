@@ -488,11 +488,21 @@ def _replacement_loss_rows(
     return pd.DataFrame(rows)
 
 
-def _run_system_loss(config: StudyConfig, ida: pd.DataFrame, system: str) -> list[pd.DataFrame]:
-    """对单个结构体系逐 IM 调用 MDOFModel 的 pelicun 损失评估。"""
+def _run_system_loss(
+    config: StudyConfig,
+    ida: pd.DataFrame,
+    system: str,
+    collapse_ida: pd.DataFrame | None = None,
+) -> list[pd.DataFrame]:
+    """对单个结构体系逐 IM 调用 MDOFModel 的 pelicun 损失评估。
+
+    ``ida`` 可以只包含需要补算的 IM 子集；``collapse_ida`` 保留完整 IDA 表用于
+    倒塌易损性拟合，避免增量损失计算时只用新增小震点导致倒塌参数失真。
+    """
 
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
-    ida_csv = _system_ida_csv(ida, system, output_root)
+    collapse_source = collapse_ida if collapse_ida is not None else ida
+    ida_csv = _system_ida_csv(collapse_source, system, output_root)
     filtered_csv, collapse_median, collapse_logstd = _collapse_info(config, ida_csv, output_root)
     filtered = pd.read_csv(filtered_csv)
     if filtered.empty:
@@ -578,6 +588,121 @@ def _expected_loss_case_index(config: StudyConfig, ida: pd.DataFrame) -> pd.Mult
     return pd.MultiIndex.from_tuples(rows, names=["system", "angle_cost_factor", "IM_g"])
 
 
+def _required_loss_columns() -> set[str]:
+    """返回可复用损失结果必须包含的列名。"""
+
+    return {
+        "system",
+        "IM_g",
+        "angle_cost_factor",
+        "repair_cost_total_usd",
+        "repair_time_days",
+        "repair_time_sequential_days",
+        "recovery_time_days",
+        "loss_ratio",
+        "loss_config_signature",
+        *LOSS_BREAKDOWN_COLUMNS,
+        *TIME_BREAKDOWN_COLUMNS,
+    }
+
+
+def _loss_case_index_from_frame(loss: pd.DataFrame) -> pd.MultiIndex:
+    """从损失结果表中提取标准化的 ``system-factor-IM`` 工况索引。"""
+
+    required_columns = {"system", "angle_cost_factor", "IM_g"}
+    if loss.empty or not required_columns.issubset(loss.columns):
+        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "IM_g"])
+    normalized = loss.loc[:, ["system", "angle_cost_factor", "IM_g"]].copy()
+    normalized["system"] = normalized["system"].astype(str)
+    normalized["angle_cost_factor"] = normalized["angle_cost_factor"].astype(float).round(8)
+    normalized["IM_g"] = normalized["IM_g"].astype(float).round(8)
+    return pd.MultiIndex.from_frame(normalized.drop_duplicates())
+
+
+def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> pd.DataFrame:
+    """读取可直接复用的损失结果行。
+
+    只有列结构、配置签名和每个工况样本数都满足当前配置的分组会被保留；不完整分组会被
+    丢弃，随后由增量损失流程补算。
+    """
+
+    if not loss_path.exists():
+        return pd.DataFrame()
+    try:
+        loss = pd.read_csv(loss_path)
+    except Exception:
+        return pd.DataFrame()
+    if loss.empty or not _required_loss_columns().issubset(loss.columns):
+        return pd.DataFrame()
+    if set(loss["loss_config_signature"].astype(str)) != {_loss_config_signature(config)}:
+        return pd.DataFrame()
+
+    expected = _expected_loss_case_index(config, ida)
+    if len(expected) == 0:
+        return pd.DataFrame()
+    observed = loss.copy()
+    observed["system"] = observed["system"].astype(str)
+    observed["IM_g"] = observed["IM_g"].astype(float).round(8)
+    observed["angle_cost_factor"] = observed["angle_cost_factor"].astype(float).round(8)
+    counts = observed.groupby(["system", "angle_cost_factor", "IM_g"]).size()
+    complete = expected.intersection(counts[counts >= config.loss.samples_per_case].index)
+    if len(complete) == 0:
+        return pd.DataFrame()
+
+    complete_keys = set(complete.to_list())
+    keep = [
+        (str(row.system), round(float(row.angle_cost_factor), 8), round(float(row.IM_g), 8))
+        in complete_keys
+        for row in observed.itertuples(index=False)
+    ]
+    return loss.loc[keep].copy().reset_index(drop=True)
+
+
+def missing_loss_case_index(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> pd.MultiIndex:
+    """返回损失评估中仍缺失的 ``system-angle_cost_factor-IM`` 工况。"""
+
+    expected = _expected_loss_case_index(config, ida)
+    reusable = reusable_loss_results(config, ida, loss_path)
+    return expected.difference(_loss_case_index_from_frame(reusable))
+
+
+def filter_ida_for_loss_cases(ida: pd.DataFrame, cases: pd.MultiIndex) -> pd.DataFrame:
+    """按缺失损失工况筛选需要重新进入 pelicun 的 IDA 行。"""
+
+    if ida.empty or len(cases) == 0:
+        return ida.iloc[0:0].copy()
+    needed = {(str(system), round(float(im_value), 8)) for system, _, im_value in cases.to_list()}
+    mask = [
+        (str(row.system), round(float(row.IM_g), 8)) in needed
+        for row in ida.itertuples(index=False)
+    ]
+    return ida.loc[mask].copy().reset_index(drop=True)
+
+
+def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+    """合并既有可复用损失结果和本次新增结果。
+
+    新结果所在的 ``system-factor-IM`` 分组会替换旧分组，避免保留半截旧样本。
+    """
+
+    if existing.empty:
+        return new.copy().reset_index(drop=True)
+    if new.empty:
+        return existing.copy().reset_index(drop=True)
+    new_keys = {
+        (str(row.system), round(float(row.angle_cost_factor), 8), round(float(row.IM_g), 8))
+        for row in new.itertuples(index=False)
+    }
+    keep = [
+        (str(row.system), round(float(row.angle_cost_factor), 8), round(float(row.IM_g), 8))
+        not in new_keys
+        for row in existing.itertuples(index=False)
+    ]
+    merged = pd.concat([existing.loc[keep], new], ignore_index=True)
+    sort_columns = [column for column in ["system", "IM_g", "angle_cost_factor", "record"] if column in merged.columns]
+    return merged.sort_values(sort_columns).reset_index(drop=True)
+
+
 def loss_results_are_complete(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> bool:
     """检查已有损失结果是否完整覆盖当前 IDA、体系和费用情景。
 
@@ -585,55 +710,39 @@ def loss_results_are_complete(config: StudyConfig, ida: pd.DataFrame, loss_path:
     的样本数不小于当前配置值时，才认为损失结果可以直接复用。
     """
 
-    if not loss_path.exists():
-        return False
-    required = {
-        "system",
-        "IM_g",
-        "angle_cost_factor",
-        "repair_cost_total_usd",
-        "repair_time_days",
-        "recovery_time_days",
-        "loss_ratio",
-        "loss_config_signature",
-        *LOSS_BREAKDOWN_COLUMNS,
-        *TIME_BREAKDOWN_COLUMNS,
-    }
-    try:
-        loss = pd.read_csv(loss_path)
-    except Exception:
-        return False
-    if loss.empty or not required.issubset(loss.columns):
-        return False
-    if set(loss["loss_config_signature"].astype(str)) != {_loss_config_signature(config)}:
-        return False
-
     expected = _expected_loss_case_index(config, ida)
     if len(expected) == 0:
         return False
-    observed = loss.copy()
-    observed["IM_g"] = observed["IM_g"].astype(float).round(8)
-    observed["angle_cost_factor"] = observed["angle_cost_factor"].astype(float).round(8)
-    counts = observed.groupby(["system", "angle_cost_factor", "IM_g"]).size()
-    missing = expected.difference(counts.index)
-    if len(missing) > 0:
-        return False
-    return bool((counts.reindex(expected) >= config.loss.samples_per_case).all())
+    reusable = reusable_loss_results(config, ida, loss_path)
+    return len(expected.difference(_loss_case_index_from_frame(reusable))) == 0
 
 
-def run_loss_assessment(config: StudyConfig, edp: pd.DataFrame) -> pd.DataFrame:
+def run_loss_assessment(
+    config: StudyConfig,
+    edp: pd.DataFrame,
+    collapse_edp: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """对 IDA EDP 结果执行 FEMA P-58 构件级损失评估。
 
     本函数参考 MDOFModel 的 ``Example6_GeneralModel_PelicunLoss_AutoCmp``：
     先用 ``CollapseAnalysis`` 处理 IDA 结果，再把过滤后的 IDA CSV 交给
     ``PelicunLossAssessment.LossAssessment``。标准构件参数由 pelicun 数据库提供；
     仅自定义可更换角钢构件在本项目中单独追加费用和工期样本。
+
+    参数
+    ----
+    config:
+        研究配置对象。
+    edp:
+        需要计算损失的 IDA EDP 子集；增量运行时可以只包含新增 IM 点。
+    collapse_edp:
+        用于倒塌易损性拟合的完整 IDA EDP 表；为空时使用 ``edp``。
     """
 
     validate_standard_component_ids(config)
     frames: list[pd.DataFrame] = []
     for system in config.systems:
-        frames.extend(_run_system_loss(config, edp, system))
+        frames.extend(_run_system_loss(config, edp, system, collapse_ida=collapse_edp))
     loss = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     if not loss.empty:
         loss["loss_config_signature"] = _loss_config_signature(config)

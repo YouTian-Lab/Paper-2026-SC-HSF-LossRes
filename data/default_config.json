@@ -7,8 +7,7 @@
   "ida_ground_motion_source": "fema_p695_default",
   "ida_max_records": null,
   "ida_num_pool": 8,
-  "ida_batch_size": 1,
-  "ida_im_values_g": [0.10, 0.20, 0.30, 0.40, 0.60, 0.80, 1.00, 1.20, 1.50],
+  "ida_im_values_g": [0.04, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.60, 0.70, 0.80, 1.00, 1.20, 1.50],
   "hazard_return_periods_year": {
     "SLE": 50,
     "DBE": 475,
@@ -18,14 +17,14 @@
     "occupancy": "RES3",
     "story_area_m2": 432.0,
     "replacement_cost_usd": 5000000.0,
-    "replacement_time_days": 1095.0
+    "replacement_time_days": 2000.0
   },
   "loss": {
     "collapse_drift_ratio": 0.10,
     "irreparable_residual_drift_ratio": 0.01,
     "angle_cost_factor_scenarios": [0.5, 1.0, 2.0],
     "rng_seed": 20260512,
-    "samples_per_case": 200
+    "samples_per_case": 500
   },
   "pushover": {
     "target_roof_drift_ratio": 0.02,

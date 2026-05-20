@@ -14,7 +14,14 @@ from .calibration import run_period_check
 from .config import StudyConfig, load_config
 from .hazard import build_hazard_curve, write_hazard_outputs
 from .ida import ida_results_are_complete, run_ida
-from .loss import loss_results_are_complete, run_loss_assessment
+from .loss import (
+    filter_ida_for_loss_cases,
+    loss_results_are_complete,
+    merge_incremental_loss_results,
+    missing_loss_case_index,
+    reusable_loss_results,
+    run_loss_assessment,
+)
 from .plots import create_all_figures, create_design_level_figures
 from .pushover import run_cyclic_pushover_stage, run_model_plot_stage
 from .records import select_seed_records
@@ -84,7 +91,8 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
     """运行或复用 IDA 分析结果。
 
     默认情况下，如果 ``results/ida_results.csv`` 已覆盖当前配置要求的全部
-    ``system-record-IM`` 工况，则直接读取并返回，不重新执行耗时的动力分析。
+    ``system-record-IM`` 工况，则直接读取并返回；如果只缺少新增 Sa 点，则只补算缺失
+    的 ``system-record-IM`` 工况。
     """
 
     root = project_root()
@@ -148,7 +156,8 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
     """运行或复用构件级损失评估结果。
 
     默认情况下，如果 ``results/loss_results.csv`` 已完整覆盖当前 IDA 强度点、结构体系
-    和角钢费用情景，则直接读取已有结果，避免重复执行耗时的 pelicun/MDOFModel 损失分析。
+    和角钢费用情景，则直接读取已有结果；如果只缺少新增 Sa 点，则只补算缺失的
+    ``system-IM-angle_cost_factor`` 工况。
     """
 
     root = project_root()
@@ -158,7 +167,21 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
         return pd.read_csv(loss_path)
     if force_recompute and loss_path.exists():
         loss_path.unlink()
-    loss = run_loss_assessment(config, ida)
+
+    if force_recompute:
+        reusable_loss = pd.DataFrame()
+        ida_to_run = ida
+    else:
+        reusable_loss = reusable_loss_results(config, ida, loss_path)
+        missing_cases = missing_loss_case_index(config, ida, loss_path)
+        ida_to_run = filter_ida_for_loss_cases(ida, missing_cases)
+
+    if ida_to_run.empty:
+        loss = reusable_loss
+    else:
+        # 只把缺失 IM 子集送入 pelicun；倒塌易损性拟合仍使用完整 IDA 表。
+        new_loss = run_loss_assessment(config, ida_to_run, collapse_edp=ida)
+        loss = merge_incremental_loss_results(reusable_loss, new_loss)
     loss.to_csv(loss_path, index=False)
     return loss
 

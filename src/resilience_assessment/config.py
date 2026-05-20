@@ -68,8 +68,6 @@ class StudyConfig:
         IDA 记录数上限。为 ``None`` 时不限制记录数。
     ida_num_pool:
         MDOFModel IDA 并行进程数。
-    ida_batch_size:
-        每批提交给 MDOFModel 的记录数量；每批完成后都会写出 checkpoint。
     ida_im_values_g:
         IDA 分析采用的谱加速度强度点，单位为 g。
     hazard_return_periods_year:
@@ -88,7 +86,6 @@ class StudyConfig:
     ida_ground_motion_source: str
     ida_max_records: int | None
     ida_num_pool: int
-    ida_batch_size: int
     ida_im_values_g: list[float]
     hazard_return_periods_year: dict[str, float]
     building: BuildingConfig
@@ -127,7 +124,6 @@ def load_config(path: Path) -> StudyConfig:
         ida_ground_motion_source=str(raw.get("ida_ground_motion_source", "project_sle")),
         ida_max_records=None if raw.get("ida_max_records") is None else int(raw.get("ida_max_records", 5)),
         ida_num_pool=int(raw.get("ida_num_pool", 8)),
-        ida_batch_size=int(raw.get("ida_batch_size", raw.get("ida_num_pool", 8))),
         ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
         building=BuildingConfig(**raw["building"]),

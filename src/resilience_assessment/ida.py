@@ -183,6 +183,41 @@ def _add_story_columns(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame
     return frame
 
 
+def _failed_mdof_rows(
+    config: StudyConfig,
+    record_paths: list[str],
+    im_values_g: list[float],
+    error: Exception,
+) -> pd.DataFrame:
+    """生成单个或少量失败 IDA 工况的占位结果。
+
+    MDOFModel 在 recorder 后处理阶段偶尔会因为某个楼层文件行数不同而抛出异常。此时
+    项目侧把对应 ``record-IM`` 标记为未完成，后续倒塌和损失流程会按失败工况处理，
+    但不会让整组并行记录丢失。
+    """
+
+    zero_story = np.zeros(config.num_stories, dtype=float)
+    rows: list[dict[str, object]] = []
+    for record_path in record_paths:
+        for im_value in im_values_g:
+            rows.append(
+                {
+                    "IM": float(im_value),
+                    "EQRecord": record_path,
+                    "MaxDrift": zero_story.copy(),
+                    "MaxAbsAccel": zero_story.copy(),
+                    "MaxRelativeAccel": zero_story.copy(),
+                    "MaxAbsVel": zero_story.copy(),
+                    "ResDrift": zero_story.copy(),
+                    "Iffinish": False,
+                    "tCurrent": 0.0,
+                    "TotalTime": 0.0,
+                    "analysis_error": str(error),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 def _normalize_mdof_ida(
     result: pd.DataFrame,
     config: StudyConfig,
@@ -242,26 +277,124 @@ def _normalize_mdof_ida(
     return _add_story_columns(frame, config)
 
 
+def _prepared_subset(
+    prepared_map: dict[str, PreparedRecord],
+    record_paths: list[str],
+) -> list[PreparedRecord] | None:
+    """返回当前记录集合对应的自备地震动元数据；FEMA 默认记录返回 ``None``。"""
+
+    if not prepared_map:
+        return None
+    return [prepared_map[path] for path in record_paths if path in prepared_map]
+
+
+def _run_mdof_ida_group(
+    config: StudyConfig,
+    system: str,
+    period_ref_s: float,
+    im_values_g: list[float],
+    record_paths: list[str],
+    prepared_map: dict[str, PreparedRecord],
+) -> pd.DataFrame:
+    """运行一组拥有相同缺失 IM 的 IDA，并在异常时自动隔离失败工况。
+
+    正常路径保持多记录并行；若 MDOFModel 某个 worker 抛出异常，则先按记录拆分重试，
+    若单条记录仍失败，再按 IM 拆分，最终只把真正异常的单点写为失败样本。
+    """
+
+    if not record_paths or not im_values_g:
+        return pd.DataFrame()
+    try:
+        wrapper = create_general_model_wrapper(config, system)
+        analyzer = mdof_ida.IDAAnalysis(wrapper)
+        raw = analyzer.Analyze(
+            IM_list=[float(value) for value in im_values_g],
+            period=float(period_ref_s),
+            EQRecordfile_list=record_paths,
+            DeltaT="AsInRecord",
+            NumPool=min(max(1, config.ida_num_pool), len(record_paths)),
+        )
+        return _normalize_mdof_ida(
+            raw,
+            config,
+            system,
+            _prepared_subset(prepared_map, record_paths),
+            period_ref_s,
+        )
+    except Exception as error:
+        if len(record_paths) > 1:
+            print(f"IDA 并行组失败，改为逐条记录隔离：{error}")
+            frames = [
+                _run_mdof_ida_group(config, system, period_ref_s, im_values_g, [record_path], prepared_map)
+                for record_path in record_paths
+            ]
+            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        if len(im_values_g) > 1:
+            record_name = _record_name_from_path(record_paths[0])
+            print(f"IDA 记录 {record_name} 失败，改为逐 IM 隔离：{error}")
+            frames = [
+                _run_mdof_ida_group(config, system, period_ref_s, [im_value], record_paths, prepared_map)
+                for im_value in im_values_g
+            ]
+            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        print(f"IDA 工况失败并标记为未完成：{_record_name_from_path(record_paths[0])}, IM={im_values_g[0]:.3f}g")
+        raw = _failed_mdof_rows(config, record_paths, im_values_g, error)
+        return _normalize_mdof_ida(
+            raw,
+            config,
+            system,
+            _prepared_subset(prepared_map, record_paths),
+            period_ref_s,
+        )
+
+
 def _record_name_from_path(record_path: str) -> str:
     """从 MDOFModel 使用的不带扩展名路径中提取记录名。"""
 
     return Path(str(record_path)).stem
 
 
-def _completed_records(existing: pd.DataFrame, system: str, im_values_g: list[float]) -> set[str]:
-    """识别已经完成全部 IM 点的记录，供续跑时跳过。"""
+def _ida_case_index_from_frame(frame: pd.DataFrame) -> pd.MultiIndex:
+    """从 IDA 结果表中提取标准化的 ``system-record-IM`` 工况索引。
 
-    if existing.empty or "system" not in existing.columns or "record" not in existing.columns:
-        return set()
-    need = {float(value) for value in im_values_g}
-    completed: set[str] = set()
-    sub = existing.loc[existing["system"] == system]
-    for record, group in sub.groupby("record"):
-        have = {round(float(value), 8) for value in group["IM_g"].dropna().to_list()}
-        target = {round(value, 8) for value in need}
-        if target.issubset(have):
-            completed.add(str(record))
-    return completed
+    ``IM_g`` 用 8 位小数归一，避免 CSV 浮点读写后因为极小误差导致缓存判断失效。
+    """
+
+    required_columns = {"system", "record", "IM_g"}
+    if frame.empty or not required_columns.issubset(frame.columns):
+        return pd.MultiIndex.from_tuples([], names=["system", "record", "IM_g"])
+    normalized = frame.loc[:, ["system", "record", "IM_g"]].copy()
+    normalized["system"] = normalized["system"].astype(str)
+    normalized["record"] = normalized["record"].astype(str)
+    normalized["IM_g"] = normalized["IM_g"].astype(float).round(8)
+    return pd.MultiIndex.from_frame(normalized.drop_duplicates())
+
+
+def _missing_ims_by_record(
+    existing: pd.DataFrame,
+    system: str,
+    record_names: list[str],
+    im_values_g: list[float],
+) -> dict[str, list[float]]:
+    """按记录列出仍需补算的 IM 点。
+
+    增加新的 Sa 点时，已经完成的旧 ``system-record-IM`` 工况会直接复用，只把缺失的
+    IM 列入待分析清单，避免整条地震动记录从头重跑。
+    """
+
+    target = {round(float(value), 8) for value in im_values_g}
+    existing_index = _ida_case_index_from_frame(existing)
+    missing: dict[str, list[float]] = {}
+    for record_name in record_names:
+        have = {
+            float(index_value[2])
+            for index_value in existing_index
+            if index_value[0] == system and index_value[1] == str(record_name)
+        }
+        pending = sorted(target - have)
+        if pending:
+            missing[str(record_name)] = [float(value) for value in pending]
+    return missing
 
 
 def _write_checkpoint(frames: list[pd.DataFrame], checkpoint_path: Path | None) -> None:
@@ -271,13 +404,6 @@ def _write_checkpoint(frames: list[pd.DataFrame], checkpoint_path: Path | None) 
         return
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     pd.concat(frames, ignore_index=True).to_csv(checkpoint_path, index=False)
-
-
-def _record_batches(records: list[str], batch_size: int) -> list[list[str]]:
-    """按配置批量切分地震动记录。"""
-
-    size = max(1, int(batch_size))
-    return [records[index : index + size] for index in range(0, len(records), size)]
 
 
 def expected_ida_case_index(config: StudyConfig) -> pd.MultiIndex:
@@ -303,24 +429,27 @@ def expected_ida_case_index(config: StudyConfig) -> pd.MultiIndex:
     return pd.MultiIndex.from_tuples(case_tuples, names=["system", "record", "IM_g"])
 
 
-def ida_results_are_complete(config: StudyConfig, ida_path: Path) -> bool:
-    """检查现有 IDA 结果是否覆盖当前配置要求的全部工况。"""
+def missing_ida_case_index(config: StudyConfig, ida_path: Path) -> pd.MultiIndex:
+    """返回当前 IDA 结果文件中仍缺失的 ``system-record-IM`` 工况。
 
+    该函数只读取已有 CSV，不触发 OpenSees 或 MDOFModel 分析，供主流程判断是否需要
+    增量补算。
+    """
+
+    expected = expected_ida_case_index(config)
     if not ida_path.exists():
-        return False
+        return expected
     try:
         existing = pd.read_csv(ida_path)
     except Exception:
-        return False
-    required_columns = {"system", "record", "IM_g"}
-    if existing.empty or not required_columns.issubset(existing.columns):
-        return False
+        return expected
+    return expected.difference(_ida_case_index_from_frame(existing))
 
-    expected = expected_ida_case_index(config)
-    normalized = existing.loc[:, ["system", "record", "IM_g"]].copy()
-    normalized["IM_g"] = normalized["IM_g"].astype(float).round(8)
-    existing_index = pd.MultiIndex.from_frame(normalized.drop_duplicates())
-    return expected.isin(existing_index).all()
+
+def ida_results_are_complete(config: StudyConfig, ida_path: Path) -> bool:
+    """检查现有 IDA 结果是否覆盖当前配置要求的全部工况。"""
+
+    return len(missing_ida_case_index(config, ida_path)) == 0
 
 
 def run_ida(
@@ -356,27 +485,31 @@ def run_ida(
             record_paths = [str(item.mdof_base_path) for item in prepared]
             record_names = [item.source.name for item in prepared]
 
-        done = _completed_records(pd.concat(frames, ignore_index=True) if frames else existing, system, im_values_g)
-        pending_paths = [path for path, name in zip(record_paths, record_names) if name not in done]
-        if not pending_paths:
+        current_existing = pd.concat(frames, ignore_index=True) if frames else existing
+        missing_by_record = _missing_ims_by_record(current_existing, system, record_names, im_values_g)
+        if not missing_by_record:
             continue
 
-        for batch in _record_batches(pending_paths, config.ida_batch_size):
-            wrapper = create_general_model_wrapper(config, system)
-            analyzer = mdof_ida.IDAAnalysis(wrapper)
-            raw = analyzer.Analyze(
-                IM_list=[float(value) for value in im_values_g],
-                period=float(period_ref_s),
-                EQRecordfile_list=batch,
-                DeltaT="AsInRecord",
-                NumPool=min(max(1, config.ida_num_pool), len(batch)),
+        # MDOFModel 对同一次 Analyze 调用使用同一组 IM_list。这里按“缺失 IM 组合”
+        # 组织记录，避免把已有的旧 IM 点重复计算一遍。
+        pending_by_im: dict[tuple[float, ...], list[str]] = {}
+        for path, name in zip(record_paths, record_names):
+            missing_ims = tuple(missing_by_record.get(str(name), []))
+            if missing_ims:
+                pending_by_im.setdefault(missing_ims, []).append(path)
+
+        prepared_map = {str(item.mdof_base_path): item for item in prepared} if prepared is not None else {}
+        for missing_ims, pending_paths in pending_by_im.items():
+            frames.append(
+                _run_mdof_ida_group(
+                    config=config,
+                    system=system,
+                    period_ref_s=period_ref_s,
+                    im_values_g=[float(value) for value in missing_ims],
+                    record_paths=pending_paths,
+                    prepared_map=prepared_map,
+                )
             )
-            if prepared is None:
-                prepared_batch = None
-            else:
-                prepared_map = {str(item.mdof_base_path): item for item in prepared}
-                prepared_batch = [prepared_map[path] for path in batch if path in prepared_map]
-            frames.append(_normalize_mdof_ida(raw, config, system, prepared_batch, period_ref_s))
             _write_checkpoint(frames, checkpoint_path)
 
     if not frames:
