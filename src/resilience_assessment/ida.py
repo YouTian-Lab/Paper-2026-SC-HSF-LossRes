@@ -7,12 +7,14 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
+import openseespy.opensees as ops
 import pandas as pd
 import MDOFModel
 from MDOFModel.analysis import IDA as mdof_ida
 from MDOFModel.analysis import ReadRecord as mdof_read_record
 from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
+from .components import ANGLE_ROTATION_EDP_TYPES
 from .config import StudyConfig
 from .models import model_angle_mrf, model_mrf, opensees_common
 from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
@@ -20,6 +22,18 @@ from .utils import project_root
 
 
 G_FACTOR = 9800.0
+ANGLE_ROTATION_POSITIONS = tuple(
+    (edp, bay, side)
+    for edp, (bay, side) in zip(
+        ANGLE_ROTATION_EDP_TYPES,
+        ((bay, side) for bay in range(1, 5) for side in (1, 2)),
+    )
+)
+ANGLE_ROTATION_ATTRS = {
+    edp: f"PeakAngleRotationByStory{edp}" for edp in ANGLE_ROTATION_EDP_TYPES
+}
+ANGLE_IDA_SCHEMA = "angle_rotation_pra8_v1"
+BASE_IDA_SCHEMA = "standard_edp_v1"
 
 
 @dataclass(frozen=True)
@@ -47,6 +61,146 @@ def _build_angle_mrf_for_mdof() -> None:
 
     model_angle_mrf.build_model()
     opensees_common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
+
+
+def _angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """返回角钢零长度转动铰单元按梁端 EDP 分组后的标签。
+
+    ``create_angle_beam_assemblies`` 中的标签规则为
+    ``40000 + story * 100 + bay * 10 + side``，每层 4 跨、每跨左右两个
+    可更换角钢转动铰。这里按 ``PRA1`` 至 ``PRA8`` 显式列出标签，保证
+    recorder 输出列与后处理分组一致。
+    """
+
+    return tuple(
+        (
+            edp,
+            tuple(
+                40000 + story * 100 + bay * 10 + side
+                for story in range(1, config.num_stories + 1)
+            ),
+        )
+        for edp, bay, side in ANGLE_ROTATION_POSITIONS
+    )
+
+
+@dataclass(frozen=True)
+class AngleRotationRecorderSetup:
+    """可被 multiprocessing pickle 的角钢转角 recorder 注册器。"""
+
+    element_tags: tuple[int, ...]
+
+    def __call__(self, tmp_dir: Path) -> None:
+        """注册角钢零长度转动铰变形 recorder。"""
+        ops.recorder(
+            "Element",
+            "-file",
+            (tmp_dir / "angle_rotation.out").as_posix(),
+            "-ele",
+            *self.element_tags,
+            "deformation",
+        )
+
+
+@dataclass(frozen=True)
+class AngleRotationPostProcess:
+    """可被 multiprocessing pickle 的角钢转角后处理器。"""
+
+    num_stories: int
+    element_tags: tuple[int, ...]
+    edp_element_tags: tuple[tuple[str, tuple[int, ...]], ...]
+
+    def __call__(self, model: GeneralModelWrapper, tmp_dir: Path) -> None:
+        """读取转角 recorder，并汇总为每个梁端位置的逐层峰值转角。"""
+
+        recorder_path = tmp_dir / "angle_rotation.out"
+        if not recorder_path.exists() or recorder_path.stat().st_size == 0:
+            for edp in ANGLE_ROTATION_EDP_TYPES:
+                setattr(model, ANGLE_ROTATION_ATTRS[edp], [0.0] * self.num_stories)
+            return
+
+        try:
+            values = np.loadtxt(recorder_path)
+        except Exception:
+            for edp in ANGLE_ROTATION_EDP_TYPES:
+                setattr(model, ANGLE_ROTATION_ATTRS[edp], [0.0] * self.num_stories)
+            return
+
+        values = np.asarray(values, dtype=float)
+        if values.ndim == 1:
+            values = values.reshape(1, -1)
+        if values.shape[1] < len(self.element_tags) and values.shape[0] == len(self.element_tags):
+            values = values.T
+
+        tag_index = {tag: index for index, tag in enumerate(self.element_tags)}
+        for edp, tags in self.edp_element_tags:
+            story_peak_rotations: list[float] = []
+            attr_name = ANGLE_ROTATION_ATTRS[edp]
+            for tag in tags:
+                index = tag_index.get(tag)
+                if index is None or index >= values.shape[1]:
+                    story_peak_rotations.append(0.0)
+                    continue
+                tag_values = np.abs(values[:, index])
+                story_peak_rotations.append(float(np.nanmax(tag_values)) if tag_values.size else 0.0)
+            setattr(model, attr_name, story_peak_rotations)
+
+
+def _flatten_angle_hinge_tags(edp_tags: tuple[tuple[str, tuple[int, ...]], ...]) -> tuple[int, ...]:
+    """按 recorder 需要的顺序展开角钢转角铰单元标签，并去除重复项。"""
+
+    tags: list[int] = []
+    seen: set[int] = set()
+    for _, grouped_tags in edp_tags:
+        for tag in grouped_tags:
+            if tag in seen:
+                continue
+            seen.add(tag)
+            tags.append(tag)
+    return tuple(tags)
+
+
+def _max_angle_rotation_from_row(row: pd.Series) -> float:
+    """返回一行 IDA 结果中 8 个梁端转角 EDP 的最大绝对值。"""
+
+    values = [
+        _max_array_value(row.get(edp))
+        for edp in ANGLE_ROTATION_EDP_TYPES
+        if edp in row.index
+    ]
+    return max(values) if values else 0.0
+
+
+def _angle_edp_arrays(row: pd.Series) -> dict[str, np.ndarray]:
+    """把一行 IDA 结果中的 ``PRA1`` 至 ``PRA8`` 还原为数组。"""
+
+    return {
+        edp: _parse_mdof_array(row.get(edp))
+        for edp in ANGLE_ROTATION_EDP_TYPES
+        if edp in row.index
+    }
+
+
+def _configure_angle_rotation_edp(wrapper: GeneralModelWrapper, config: StudyConfig) -> None:
+    """给角钢框架的 MDOFModel wrapper 增加自定义转角 EDP。
+
+    MDOFModel 0.6.0 支持在 ``GeneralModelWrapper`` 上注册自定义 recorder 和
+    后处理函数；这里把 4 跨左右梁端零长度转动铰分别汇总为 ``PRA1`` 至
+    ``PRA8``，每个 EDP 都包含 1--6 层的峰值绝对转角。
+    """
+
+    edp_tags = _angle_hinge_tags_by_edp(config)
+    all_tags = _flatten_angle_hinge_tags(edp_tags)
+    wrapper.extra_recorder_setup = AngleRotationRecorderSetup(all_tags)
+    wrapper.extra_post_process = AngleRotationPostProcess(config.num_stories, all_tags, edp_tags)
+
+
+def _extra_edp_for_system(system: str) -> dict[str, str] | None:
+    """返回传给 MDOFModel IDA 的自定义 EDP 配置。"""
+
+    if system == "angle_mrf":
+        return {edp: ANGLE_ROTATION_ATTRS[edp] for edp in ANGLE_ROTATION_EDP_TYPES}
+    return None
 
 
 def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralModelWrapper:
@@ -79,6 +233,8 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
     # OpenSees 的 Path timeSeries 对中文工作目录不够稳健；这里只把求解器 scratch
     # 文件放到系统临时目录的 ASCII 子目录，正式输入、结果和图件仍保存在项目内。
     wrapper.TmpDir = Path(tempfile.gettempdir()) / "angle_frame_resilience" / "mdof_opensees" / system
+    if system == "angle_mrf":
+        _configure_angle_rotation_edp(wrapper, config)
     return wrapper
 
 
@@ -175,16 +331,25 @@ def _add_story_columns(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame
         drift = _parse_mdof_array(row.get("MaxDrift"))
         accel = _parse_mdof_array(row.get("MaxAbsAccel")) / G_FACTOR
         res_drift = _parse_mdof_array(row.get("ResDrift"))
+        angle_rotations = _angle_edp_arrays(row)
         max_res = float(np.max(np.abs(res_drift))) if res_drift.size else 0.0
         for story in range(1, config.num_stories + 1):
             frame.at[idx, f"pid_story_{story}"] = float(abs(drift[story - 1])) if story <= len(drift) else 0.0
             frame.at[idx, f"pfa_story_{story}_g"] = float(abs(accel[story - 1])) if story <= len(accel) else 0.0
             frame.at[idx, f"ridr_story_{story}"] = max_res
+            story_angle_values: list[float] = []
+            for edp, angle_rotation in angle_rotations.items():
+                value = float(abs(angle_rotation[story - 1])) if story <= len(angle_rotation) else 0.0
+                frame.at[idx, f"angle_rotation_{edp.lower()}_story_{story}"] = value
+                story_angle_values.append(value)
+            if story_angle_values:
+                frame.at[idx, f"angle_rotation_story_{story}"] = max(story_angle_values)
     return frame
 
 
 def _failed_mdof_rows(
     config: StudyConfig,
+    system: str,
     record_paths: list[str],
     im_values_g: list[float],
     error: Exception,
@@ -200,21 +365,23 @@ def _failed_mdof_rows(
     rows: list[dict[str, object]] = []
     for record_path in record_paths:
         for im_value in im_values_g:
-            rows.append(
-                {
-                    "IM": float(im_value),
-                    "EQRecord": record_path,
-                    "MaxDrift": zero_story.copy(),
-                    "MaxAbsAccel": zero_story.copy(),
-                    "MaxRelativeAccel": zero_story.copy(),
-                    "MaxAbsVel": zero_story.copy(),
-                    "ResDrift": zero_story.copy(),
-                    "Iffinish": False,
-                    "tCurrent": 0.0,
-                    "TotalTime": 0.0,
-                    "analysis_error": str(error),
-                }
-            )
+            row: dict[str, object] = {
+                "IM": float(im_value),
+                "EQRecord": record_path,
+                "MaxDrift": zero_story.copy(),
+                "MaxAbsAccel": zero_story.copy(),
+                "MaxRelativeAccel": zero_story.copy(),
+                "MaxAbsVel": zero_story.copy(),
+                "ResDrift": zero_story.copy(),
+                "Iffinish": False,
+                "tCurrent": 0.0,
+                "TotalTime": 0.0,
+                "analysis_error": str(error),
+            }
+            if system == "angle_mrf":
+                for edp in ANGLE_ROTATION_EDP_TYPES:
+                    row[edp] = zero_story.copy()
+            rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -271,8 +438,16 @@ def _normalize_mdof_ida(
     frame["max_ridr"] = frame["ResDrift"].map(_max_array_value)
     frame["max_pfa_g"] = frame["MaxAbsAccel"].map(_max_array_value) / G_FACTOR
     frame["collapse"] = (~frame["success"]) | (frame["max_pid"] >= config.loss.collapse_drift_ratio)
-    # 当前 MDOFModel 通用封装器不输出角钢铰转角，先用最大层间位移角作为角钢需求保守代理。
-    frame["max_hinge_rotation"] = np.where(system == "angle_mrf", frame["max_pid"], 0.0)
+    if system == "angle_mrf":
+        if set(ANGLE_ROTATION_EDP_TYPES).issubset(frame.columns):
+            frame["max_hinge_rotation"] = frame.apply(_max_angle_rotation_from_row, axis=1)
+            frame["ida_edp_schema"] = ANGLE_IDA_SCHEMA
+        else:
+            frame["max_hinge_rotation"] = np.nan
+            frame["ida_edp_schema"] = "missing_angle_rotation"
+    else:
+        frame["max_hinge_rotation"] = 0.0
+        frame["ida_edp_schema"] = BASE_IDA_SCHEMA
     frame["source_backend"] = "MDOFModel.IDAAnalysis"
     return _add_story_columns(frame, config)
 
@@ -313,6 +488,7 @@ def _run_mdof_ida_group(
             EQRecordfile_list=record_paths,
             DeltaT="AsInRecord",
             NumPool=min(max(1, config.ida_num_pool), len(record_paths)),
+            ExtraEDP=_extra_edp_for_system(system),
         )
         return _normalize_mdof_ida(
             raw,
@@ -338,7 +514,7 @@ def _run_mdof_ida_group(
             ]
             return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         print(f"IDA 工况失败并标记为未完成：{_record_name_from_path(record_paths[0])}, IM={im_values_g[0]:.3f}g")
-        raw = _failed_mdof_rows(config, record_paths, im_values_g, error)
+        raw = _failed_mdof_rows(config, system, record_paths, im_values_g, error)
         return _normalize_mdof_ida(
             raw,
             config,
@@ -370,8 +546,39 @@ def _ida_case_index_from_frame(frame: pd.DataFrame) -> pd.MultiIndex:
     return pd.MultiIndex.from_frame(normalized.drop_duplicates())
 
 
+def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
+    """判断单行 IDA 结果是否满足当前体系需要的 EDP schema。"""
+
+    system = str(row.get("system", ""))
+    if system != "angle_mrf":
+        return True
+    if str(row.get("ida_edp_schema", "")) != ANGLE_IDA_SCHEMA:
+        return False
+    for edp in ANGLE_ROTATION_EDP_TYPES:
+        if edp not in row.index:
+            return False
+        rotation = _parse_mdof_array(row.get(edp))
+        if rotation.size < config.num_stories or not np.all(np.isfinite(rotation[: config.num_stories])):
+            return False
+    return True
+
+
+def _reusable_ida_case_index_from_frame(frame: pd.DataFrame, config: StudyConfig) -> pd.MultiIndex:
+    """提取当前代码可复用的 IDA 工况索引。
+
+    普通 MRF 的旧结果仍可复用；角钢 MRF 必须包含当前 ``PRA1`` 至 ``PRA8`` 转角 EDP schema，
+    以避免继续使用过去以 ``max_pid`` 代理角钢转角的缓存。
+    """
+
+    if frame.empty or not {"system", "record", "IM_g"}.issubset(frame.columns):
+        return pd.MultiIndex.from_tuples([], names=["system", "record", "IM_g"])
+    reusable_mask = [_has_current_ida_edp_schema(row, config) for _, row in frame.iterrows()]
+    return _ida_case_index_from_frame(frame.loc[reusable_mask])
+
+
 def _missing_ims_by_record(
     existing: pd.DataFrame,
+    config: StudyConfig,
     system: str,
     record_names: list[str],
     im_values_g: list[float],
@@ -383,7 +590,7 @@ def _missing_ims_by_record(
     """
 
     target = {round(float(value), 8) for value in im_values_g}
-    existing_index = _ida_case_index_from_frame(existing)
+    existing_index = _reusable_ida_case_index_from_frame(existing, config)
     missing: dict[str, list[float]] = {}
     for record_name in record_names:
         have = {
@@ -443,7 +650,7 @@ def missing_ida_case_index(config: StudyConfig, ida_path: Path) -> pd.MultiIndex
         existing = pd.read_csv(ida_path)
     except Exception:
         return expected
-    return expected.difference(_ida_case_index_from_frame(existing))
+    return expected.difference(_reusable_ida_case_index_from_frame(existing, config))
 
 
 def ida_results_are_complete(config: StudyConfig, ida_path: Path) -> bool:
@@ -486,7 +693,7 @@ def run_ida(
             record_names = [item.source.name for item in prepared]
 
         current_existing = pd.concat(frames, ignore_index=True) if frames else existing
-        missing_by_record = _missing_ims_by_record(current_existing, system, record_names, im_values_g)
+        missing_by_record = _missing_ims_by_record(current_existing, config, system, record_names, im_values_g)
         if not missing_by_record:
             continue
 
@@ -517,5 +724,10 @@ def run_ida(
     final = pd.concat(frames, ignore_index=True)
     if {"system", "record", "IM_g"}.issubset(final.columns):
         final = final.drop_duplicates(subset=["system", "record", "IM_g"], keep="last").reset_index(drop=True)
+        keep_current_schema = [_has_current_ida_edp_schema(row, config) for _, row in final.iterrows()]
+        final = final.loc[keep_current_schema].reset_index(drop=True)
+    if "ida_edp_schema" not in final.columns:
+        final["ida_edp_schema"] = ""
+    final.loc[(final["system"].astype(str) != "angle_mrf") & (final["ida_edp_schema"].astype(str) == ""), "ida_edp_schema"] = BASE_IDA_SCHEMA
     _write_checkpoint([final], checkpoint_path)
     return final

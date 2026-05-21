@@ -220,8 +220,9 @@ def create_standard_beams() -> None:
 def create_angle_beam_assemblies(offset: float = 200.0) -> None:
     """建立可更换耗能角钢框架的梁端角钢组件。
 
-    梁端设置短刚臂和零长度转动弹簧，梁中段仍采用 forceBeamColumn
-    单元，以便同时输出主梁和可更换角钢的非线性需求。
+    原始 ``Model_AngleMRF.tcl`` 对 4 跨梁端都设置了角钢转动铰。本函数
+    保持该布置：每层一榀框架共有 4 跨 x 2 梁端 = 8 个角钢梁端转动需求，
+    对应损失评估中的 ``PRA1`` 至 ``PRA8`` 自定义转角 EDP。
     """
 
     a_rigid = 1.0e5

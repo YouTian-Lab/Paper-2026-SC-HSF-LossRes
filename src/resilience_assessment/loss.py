@@ -8,22 +8,23 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
 
 from MDOFModel.analysis import Collapse
 from MDOFModel.loss.PelicunLossAssessment import PelicunLossAssessment
 
 from .components import (
+    ANGLE_ROTATION_EDP_TYPES,
+    CUSTOM_ANGLE_COMPONENT_ID,
+    CUSTOM_ANGLE_COMPONENT_IDS,
     component_inventory,
-    custom_angle_model,
-    custom_angle_total_quantity,
+    custom_angle_components_for_mdof,
     validate_standard_component_ids,
 )
 from .config import StudyConfig
 from .utils import project_root
 
 M2_TO_FT2 = 10.7639104167
-LOSS_RESULT_SCHEMA_VERSION = "time_breakdown_v3"
+LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_v1"
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",
@@ -130,7 +131,24 @@ def _system_ida_csv(ida: pd.DataFrame, system: str, output_dir: Path) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "IDA_results.csv"
-    ida.loc[ida["system"] == system].to_csv(path, index=False, encoding="utf-8-sig")
+    mdof_columns = [
+        "IM",
+        "EQRecord",
+        "MaxDrift",
+        "MaxAbsAccel",
+        "MaxRelativeAccel",
+        "MaxAbsVel",
+        "PGV",
+        "ResDrift",
+        "Iffinish",
+        "tCurrent",
+        "TotalTime",
+    ]
+    for edp_type in ANGLE_ROTATION_EDP_TYPES:
+        if edp_type in ida.columns:
+            mdof_columns.append(edp_type)
+    available_columns = [column for column in mdof_columns if column in ida.columns]
+    ida.loc[ida["system"] == system, available_columns].to_csv(path, index=False, encoding="utf-8-sig")
     return path
 
 
@@ -224,11 +242,15 @@ def _grouped_repair_columns(group: pd.DataFrame, prefix: str, structural_ids: se
 def _explicit_structural_component_ids(config: StudyConfig, system: str) -> set[str]:
     """返回项目显式输入的 FEMA 结构构件 ID 集合。"""
 
-    return {
+    structural_ids = {
         component.component_id
         for component in component_inventory(config, system)
-        if component.category == "structural"
+        if component.category in {"structural", "replaceable_angle"}
     }
+    if system == "angle_mrf":
+        structural_ids.add(CUSTOM_ANGLE_COMPONENT_ID)
+        structural_ids.update(CUSTOM_ANGLE_COMPONENT_IDS)
+    return structural_ids
 
 
 def _pelicun_repair_breakdown(config: StudyConfig, system: str, output_dir: Path, sample_count: int) -> dict[str, np.ndarray]:
@@ -268,56 +290,6 @@ def _pelicun_repair_breakdown(config: StudyConfig, system: str, output_dir: Path
     return result
 
 
-def _custom_angle_samples(
-    config: StudyConfig,
-    ida_group: pd.DataFrame,
-    sample_count: int,
-    factor: float,
-    rng: np.random.Generator,
-) -> tuple[np.ndarray, np.ndarray]:
-    """生成可更换角钢构件的附加修复费用和时间样本。
-
-    MDOFModel 当前通用封装器只输出楼层 EDP；角钢铰转角在本项目中暂用
-    ``max_hinge_rotation`` 列提供的需求代理。后续若在 MDOFModel wrapper 中
-    增加角钢铰 recorder，本函数可直接改为使用真实铰转角。
-    """
-
-    if sample_count <= 0 or ida_group.empty:
-        return np.zeros(sample_count), np.zeros(sample_count)
-
-    model = custom_angle_model(factor)
-    demands = ida_group.get("max_hinge_rotation", ida_group["max_pid"]).to_numpy(dtype=float)
-    total_quantity = custom_angle_total_quantity(config)
-    costs = np.zeros(sample_count, dtype=float)
-    times = np.zeros(sample_count, dtype=float)
-
-    for sample_index in range(sample_count):
-        demand = max(float(demands[sample_index % len(demands)]), 1.0e-8)
-        p_ge = [
-            float(norm.cdf((np.log(demand) - np.log(theta)) / model.beta))
-            for theta in model.limit_states
-        ]
-        probabilities = np.array(
-            [
-                1.0 - p_ge[0],
-                p_ge[0] - p_ge[1],
-                p_ge[1] - p_ge[2],
-                p_ge[2],
-            ],
-            dtype=float,
-        )
-        probabilities = np.clip(probabilities, 0.0, 1.0)
-        probabilities = probabilities / probabilities.sum() if probabilities.sum() > 0 else np.array([1, 0, 0, 0])
-        damage_state = int(rng.choice(np.arange(4), p=probabilities))
-        if damage_state == 0:
-            continue
-        cost_median = model.base_cost_usd[damage_state - 1] * total_quantity
-        time_median = model.base_time_days[damage_state - 1] * total_quantity
-        costs[sample_index] = float(rng.lognormal(np.log(cost_median), 0.30))
-        times[sample_index] = float(rng.lognormal(np.log(time_median), 0.40))
-    return costs, times
-
-
 def _aggregate_to_loss_rows(
     config: StudyConfig,
     aggregate: pd.DataFrame,
@@ -325,9 +297,7 @@ def _aggregate_to_loss_rows(
     im_value: float,
     factor: float,
     source_record_count: int,
-    ida_group: pd.DataFrame,
     output_dir: Path,
-    rng: np.random.Generator,
 ) -> pd.DataFrame:
     """把 MDOFModel 的 pelicun 聚合损失样本转换为项目统一损失表。"""
 
@@ -371,21 +341,13 @@ def _aggregate_to_loss_rows(
         | (replacement_irreparable_cost > 0.0)
     )
 
-    angle_cost = np.zeros(len(aggregate), dtype=float)
-    angle_time = np.zeros(len(aggregate), dtype=float)
-    if system == "angle_mrf":
-        angle_cost, angle_time = _custom_angle_samples(config, ida_group, len(aggregate), factor, rng)
-        # 若样本已经进入倒塌或不可修复重建，构件维修费用由重建费用覆盖，不再额外叠加角钢维修。
-        angle_cost[replacement_mask] = 0.0
-        angle_time[replacement_mask] = 0.0
-
-    structural_cost = breakdown["structural"].copy() + angle_cost
+    structural_cost = breakdown["structural"].copy()
     nonstructural_cost = breakdown["nonstructural"].copy()
-    structural_time = breakdown["time_structural"].copy() + angle_time
+    structural_time = breakdown["time_structural"].copy()
     nonstructural_time = breakdown["time_nonstructural"].copy()
-    total_cost = base_cost + angle_cost
-    total_parallel_time = base_parallel_time + angle_time
-    total_sequential_time = base_sequential_time + angle_time
+    total_cost = base_cost
+    total_parallel_time = base_parallel_time
+    total_sequential_time = base_sequential_time
 
     # pelicun 在重建样本中以 replacement DV 代表总损失；此时结构和非结构维修分项不应再参与堆叠。
     structural_cost[replacement_mask] = 0.0
@@ -507,6 +469,8 @@ def _run_system_loss(
     filtered = pd.read_csv(filtered_csv)
     if filtered.empty:
         return []
+    if system == "angle_mrf" and not set(ANGLE_ROTATION_EDP_TYPES).issubset(filtered.columns):
+        raise ValueError("angle_mrf 损失评估需要 IDA 结果中的 PRA1--PRA8 转角 EDP；请先重新运行 IDA 阶段。")
 
     assessment = PelicunLossAssessment(
         NumOfStories=config.num_stories,
@@ -518,30 +482,37 @@ def _run_system_loss(
     )
     struct_cmp = _structural_cmp_for_mdof(config, system)
     frames: list[pd.DataFrame] = []
-    rng = np.random.default_rng(config.loss.rng_seed)
 
     for im_value in sorted(ida.loc[ida["system"] == system, "IM_g"].astype(float).unique()):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
         if ida_group.empty:
             continue
         factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
-        try:
-            safe_im = f"{float(im_value):.3f}".replace(".", "p")
-            results = assessment.LossAssessment(
-                IdaCsv=filtered_csv,
-                ImLevel=float(im_value),
-                StructuralCmp=struct_cmp,
-                ReplacementCost=config.building.replacement_cost_usd,
-                ReplacementTime=config.building.replacement_time_days,
-                CollapseMedian=collapse_median,
-                CollapseLogStd=collapse_logstd,
-                OutputDir=str(output_root / f"IM_{safe_im}g"),
-            )
-            aggregate = results["AggLoss"]
-        except Exception:
-            aggregate = pd.DataFrame()
-
         for factor in factors:
+            safe_im = f"{float(im_value):.3f}".replace(".", "p")
+            safe_factor = f"{float(factor):.2f}".replace(".", "p")
+            output_dir = output_root / f"IM_{safe_im}g"
+            custom_components = None
+            if system == "angle_mrf":
+                output_dir = output_root / f"IM_{safe_im}g_factor_{safe_factor}"
+                custom_components = custom_angle_components_for_mdof(config, float(factor))
+
+            try:
+                results = assessment.LossAssessment(
+                    IdaCsv=filtered_csv,
+                    ImLevel=float(im_value),
+                    StructuralCmp=struct_cmp,
+                    CustomComponents=custom_components,
+                    ReplacementCost=config.building.replacement_cost_usd,
+                    ReplacementTime=config.building.replacement_time_days,
+                    CollapseMedian=collapse_median,
+                    CollapseLogStd=collapse_logstd,
+                    OutputDir=str(output_dir),
+                )
+                aggregate = results["AggLoss"]
+            except Exception:
+                aggregate = pd.DataFrame()
+
             if aggregate.empty:
                 frames.append(
                     _replacement_loss_rows(
@@ -562,9 +533,7 @@ def _run_system_loss(
                         float(im_value),
                         float(factor),
                         len(ida_group),
-                        ida_group,
-                        output_root / f"IM_{safe_im}g",
-                        rng,
+                        output_dir,
                     )
                 )
     return frames
@@ -727,7 +696,8 @@ def run_loss_assessment(
     本函数参考 MDOFModel 的 ``Example6_GeneralModel_PelicunLoss_AutoCmp``：
     先用 ``CollapseAnalysis`` 处理 IDA 结果，再把过滤后的 IDA CSV 交给
     ``PelicunLossAssessment.LossAssessment``。标准构件参数由 pelicun 数据库提供；
-    仅自定义可更换角钢构件在本项目中单独追加费用和工期样本。
+    自定义可更换角钢构件通过 MDOFModel 的 ``CustomComponents`` 接口直接进入
+    pelicun，需求类型为角钢梁端转角 EDP ``PRA1`` 至 ``PRA8``。
 
     参数
     ----
