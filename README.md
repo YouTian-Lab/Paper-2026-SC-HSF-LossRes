@@ -58,6 +58,45 @@ conda activate .\.venv
 .\.venv\python.exe -c "from resilience_assessment import workflow; from resilience_assessment.ida import run_ida; cfg=workflow.load_default_config(); periods=workflow.check_models(cfg); p=float(periods.loc[periods['system']=='angle_mrf','T1_s'].iloc[0]); print(run_ida(cfg,p,[0.05],max_records=1)[['system','IM_g','success','max_pid']])"
 ```
 
+## 基于 OSMG 的 IMK 节点辅助模块
+
+项目新增了 `resilience_assessment.models.imk`，只保留两个公开函数：
+
+- `generate_steel_w_imk_parameters(...)`：由 W 形钢截面参数自动生成 `IMKBilin` 参数；
+- `build_imk_zero_length_hinge(...)`：根据 IMK 参数在 OpenSeesPy 中定义材料并创建零长度转动铰。
+
+`osmg` 为可选依赖，需在 **Python 3.11+** 环境单独安装：
+
+```powershell
+pip install osmg
+```
+
+最小示例：
+
+```python
+from resilience_assessment.models import (
+    build_imk_zero_length_hinge,
+    generate_steel_w_imk_parameters,
+)
+
+imk = generate_steel_w_imk_parameters(
+    d=450.0,
+    bf=200.0,
+    tf=24.0,
+    tw=16.0,
+    yield_stress_mpa=460.0,
+    element_length_mm=7500.0,
+)
+
+build_imk_zero_length_hinge(
+    mat_tag=30001,
+    element_tag=40001,
+    node_i=70001,
+    node_j=80001,
+    imk_params=imk,
+)
+```
+
 ## 构件数据原则
 
 标准 FEMA P-58 构件的数量、楼层位置和方向由 `data/default_config.json` 中的 `components` 参数控制；易损性、修复费用和修复工期由当前 `.venv` 中的 pelicun/FEMA P-58 数据库提供。只有 `CUSTOM.REPLACEABLE_ANGLE` 这类数据库不存在的新构件在 `custom_angle` 配置块中保存自定义参数，并用于角钢费用/工期敏感性。

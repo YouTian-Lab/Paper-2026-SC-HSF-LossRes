@@ -21,6 +21,7 @@ from scipy.stats import norm
 from MDOFModel.analysis import Collapse
 
 from .config import StudyConfig
+from .ida import ANGLE_IDA_SCHEMA, BASE_IDA_SCHEMA
 from .loss import component_repair_cost_contributions
 from .utils import project_root
 
@@ -382,12 +383,21 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
     """读取或基于 IDA 结果拟合倒塌易损性参数表。"""
 
     path = project_root() / "results" / "collapse_fragility_params.csv"
-    required = {"system", "median_g", "logstd"}
+    required = {"system", "median_g", "logstd", "source_ida_schema"}
     if path.exists():
         try:
             params = pd.read_csv(path)
             if required.issubset(params.columns) and set(config.systems).issubset(set(params["system"])):
-                return params
+                schema_by_system = {
+                    row.system: str(row.source_ida_schema)
+                    for row in params.itertuples(index=False)
+                }
+                current = {
+                    system: ANGLE_IDA_SCHEMA if system == "angle_mrf" else BASE_IDA_SCHEMA
+                    for system in config.systems
+                }
+                if all(schema_by_system.get(system) == schema for system, schema in current.items()):
+                    return params
         except Exception:
             pass
 
@@ -416,6 +426,7 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
                     "median_g": float(fit["median"]),
                     "logstd": float(fit["logstd"]),
                     "drift_limit": config.loss.collapse_drift_ratio,
+                    "source_ida_schema": ANGLE_IDA_SCHEMA if system == "angle_mrf" else BASE_IDA_SCHEMA,
                 }
             )
         except Exception:

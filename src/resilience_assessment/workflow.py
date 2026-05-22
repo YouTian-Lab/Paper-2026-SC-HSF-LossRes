@@ -124,7 +124,7 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
         ida_path.unlink()
 
     period_ref = _angle_frame_period(periods_path)
-    _stage(f"IDA：开始计算，参考周期 T1 = {period_ref:.3f} s")
+    _stage(f"IDA_3D：开始计算双向记录对，参考周期 T1 = {period_ref:.3f} s")
     ida = run_ida(
         config=config,
         period_ref_s=period_ref,
@@ -133,7 +133,7 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
         checkpoint_path=ida_path,
     )
     ida.to_csv(ida_path, index=False)
-    _stage(f"IDA：完成并写出 {len(ida)} 行结果")
+    _stage(f"IDA_3D：完成并写出 {len(ida)} 行结果")
     return ida
 
 

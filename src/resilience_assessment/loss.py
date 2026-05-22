@@ -25,7 +25,7 @@ from .config import StudyConfig
 from .utils import project_root
 
 M2_TO_FT2 = 10.7639104167
-LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_cost_time_v3"
+LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_3d_cost_time_v1"
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",
@@ -153,22 +153,50 @@ def _system_ida_csv(config: StudyConfig, ida: pd.DataFrame, system: str, output_
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "IDA_results.csv"
-    mdof_columns = [
-        "IM",
-        "EQRecord",
-        "MaxDrift",
-        "MaxAbsAccel",
-        "MaxRelativeAccel",
-        "MaxAbsVel",
-        "PGV",
-        "ResDrift",
-        "Iffinish",
-        "tCurrent",
-        "TotalTime",
-    ]
-    for edp_type in angle_rotation_edp_types(config):
-        if edp_type in ida.columns:
-            mdof_columns.append(edp_type)
+    if {"MaxDrift_X", "MaxDrift_Y", "EQRecord_X", "EQRecord_Y"}.issubset(ida.columns):
+        mdof_columns = [
+            "IM",
+            "EQRecord_X",
+            "EQRecord_Y",
+            "MaxDrift_X",
+            "MaxDrift_Y",
+            "MaxAbsAccel_X",
+            "MaxAbsAccel_Y",
+            "MaxAbsVel_X",
+            "MaxAbsVel_Y",
+            "PGV_X",
+            "PGV_Y",
+            "ResDrift_X",
+            "ResDrift_Y",
+            "Iffinish",
+            "Iffinish_X",
+            "Iffinish_Y",
+            "tCurrent_X",
+            "tCurrent_Y",
+            "TotalTime",
+        ]
+        for edp_type in angle_rotation_edp_types(config):
+            for suffix in ("_X", "_Y"):
+                column = f"{edp_type}{suffix}"
+                if column in ida.columns:
+                    mdof_columns.append(column)
+    else:
+        mdof_columns = [
+            "IM",
+            "EQRecord",
+            "MaxDrift",
+            "MaxAbsAccel",
+            "MaxRelativeAccel",
+            "MaxAbsVel",
+            "PGV",
+            "ResDrift",
+            "Iffinish",
+            "tCurrent",
+            "TotalTime",
+        ]
+        for edp_type in angle_rotation_edp_types(config):
+            if edp_type in ida.columns:
+                mdof_columns.append(edp_type)
     available_columns = [column for column in mdof_columns if column in ida.columns]
     ida.loc[ida["system"] == system, available_columns].to_csv(path, index=False, encoding="utf-8-sig")
     return path
@@ -630,8 +658,12 @@ def _run_system_loss(
     filtered = pd.read_csv(filtered_csv)
     if filtered.empty:
         return []
-    if system == "angle_mrf" and not set(angle_rotation_edp_types(config)).issubset(filtered.columns):
-        raise ValueError("angle_mrf 损失评估需要 IDA 结果中的 PRA1--PRA8 转角 EDP；请先重新运行 IDA 阶段。")
+    if system == "angle_mrf":
+        edp_types = angle_rotation_edp_types(config)
+        has_3d_angle_edp = all(f"{edp}{suffix}" in filtered.columns for edp in edp_types for suffix in ("_X", "_Y"))
+        has_2d_angle_edp = set(edp_types).issubset(filtered.columns)
+        if not (has_3d_angle_edp or has_2d_angle_edp):
+            raise ValueError("angle_mrf 损失评估需要 IDA 结果中的 PRA1--PRA8 双向转角 EDP；请先重新运行 IDA 阶段。")
 
     assessment = PelicunLossAssessment(
         NumOfStories=config.num_stories,

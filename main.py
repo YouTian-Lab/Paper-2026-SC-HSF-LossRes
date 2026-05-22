@@ -5,6 +5,7 @@
 """
 
 from __future__ import annotations
+from pickle import TRUE
 
 from resilience_assessment import workflow
 
@@ -33,4 +34,4 @@ def main(force_recompute_ida: bool = False, force_recompute_loss: bool = False) 
 
 
 if __name__ == "__main__":
-    main()
+    main(force_recompute_ida = TRUE, force_recompute_loss = TRUE)

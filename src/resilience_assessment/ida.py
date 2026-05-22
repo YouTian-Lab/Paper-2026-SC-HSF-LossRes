@@ -10,7 +10,7 @@ import numpy as np
 import openseespy.opensees as ops
 import pandas as pd
 import MDOFModel
-from MDOFModel.analysis import IDA as mdof_ida
+from MDOFModel.analysis import IDA_3D as mdof_ida_3d
 from MDOFModel.analysis import ReadRecord as mdof_read_record
 from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
@@ -22,8 +22,8 @@ from .utils import project_root
 
 
 G_FACTOR = 9800.0
-ANGLE_IDA_SCHEMA = "angle_rotation_pra8_v1"
-BASE_IDA_SCHEMA = "standard_edp_v1"
+ANGLE_IDA_SCHEMA = "angle_rotation_pra8_3d_v1"
+BASE_IDA_SCHEMA = "standard_edp_3d_v1"
 
 
 def _angle_rotation_positions(config: StudyConfig) -> tuple[tuple[str, int, int], ...]:
@@ -54,7 +54,7 @@ class PreparedRecord:
 
     MDOFModel 的 ReadRecord 工具要求输入路径不带扩展名，并在内部自动查找
     ``.txt`` 或 ``.at2`` 文件。因此这里把项目内两列 CSV 记录复制为两列
-    TXT，并把不带扩展名的路径交给 IDAAnalysis。
+    TXT，并把不带扩展名的路径交给 IDA_3D；项目内单分量记录会作为 X/Y 相同的记录对使用。
     """
 
     source: GroundMotion
@@ -177,22 +177,26 @@ def _flatten_angle_hinge_tags(edp_tags: tuple[tuple[str, tuple[int, ...]], ...])
 def _max_angle_rotation_from_row(row: pd.Series, config: StudyConfig) -> float:
     """返回一行 IDA 结果中 8 个梁端转角 EDP 的最大绝对值。"""
 
-    values = [
-        _max_array_value(row.get(edp))
-        for edp in angle_rotation_edp_types(config)
-        if edp in row.index
-    ]
+    values = []
+    for edp in angle_rotation_edp_types(config):
+        if f"{edp}_X" in row.index or f"{edp}_Y" in row.index:
+            envelope = _array_envelope(row.get(f"{edp}_X"), row.get(f"{edp}_Y"))
+            values.append(float(envelope.max()) if envelope.size else 0.0)
+        elif edp in row.index:
+            values.append(_max_array_value(row.get(edp)))
     return max(values) if values else 0.0
 
 
 def _angle_edp_arrays(row: pd.Series, config: StudyConfig) -> dict[str, np.ndarray]:
-    """把一行 IDA 结果中的 ``PRA1`` 至 ``PRA8`` 还原为数组。"""
+    """把一行 IDA 结果中的 ``PRA1`` 至 ``PRA8`` 还原为逐层包络数组。"""
 
-    return {
-        edp: _parse_mdof_array(row.get(edp))
-        for edp in angle_rotation_edp_types(config)
-        if edp in row.index
-    }
+    arrays: dict[str, np.ndarray] = {}
+    for edp in angle_rotation_edp_types(config):
+        if f"{edp}_X" in row.index or f"{edp}_Y" in row.index:
+            arrays[edp] = _array_envelope(row.get(f"{edp}_X"), row.get(f"{edp}_Y"))
+        elif edp in row.index:
+            arrays[edp] = np.abs(_parse_mdof_array(row.get(edp)))
+    return arrays
 
 
 def _configure_angle_rotation_edp(wrapper: GeneralModelWrapper, config: StudyConfig) -> None:
@@ -232,7 +236,7 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
     返回
     ----
     GeneralModelWrapper
-        可由 ``MDOFModel.analysis.IDA.IDAAnalysis`` 直接操纵的模型对象。
+        可由 ``MDOFModel.analysis.IDA_3D.IDA3DAnalysis`` 直接操纵的模型对象。
     """
 
     floor_nodes = [story * 100 + 3 for story in range(1, config.num_stories + 1)]
@@ -305,6 +309,25 @@ def _default_fema_p695_record_paths(max_records: int | None = None) -> list[str]
     return paths if max_records is None else paths[:max_records]
 
 
+def _default_fema_p695_record_pairs(max_records: int | None = None) -> list[tuple[str, str]]:
+    """返回 MDOFModel 内置 FEMA P-695 双向记录对的不带扩展名路径。
+
+    ``IDA_3D`` 的强度指标为 X/Y 两个分量在参考周期处谱加速度的几何平均值，
+    因此这里必须保持 FEMA P-695 元数据中的 X、Y 分量一一配对。
+    """
+
+    fema_dir = Path(MDOFModel.__file__).parent / "Resources" / "FEMA_P-695_far-field_ground_motions"
+    meta = pd.read_table(fema_dir / "MetaData.txt", sep=",")
+    pairs = [
+        (
+            str(fema_dir / str(row.AccelXfile).replace(".txt", "")),
+            str(fema_dir / str(row.AccelYfile).replace(".txt", "")),
+        )
+        for row in meta.itertuples(index=False)
+    ]
+    return pairs if max_records is None else pairs[:max_records]
+
+
 def _seed_sa_for_mdof_record(record_base_path: str, period_ref_s: float) -> float:
     """计算 MDOFModel 默认记录在参考周期处的原始谱加速度。"""
 
@@ -318,6 +341,18 @@ def _seed_sa_for_mdof_record(record_base_path: str, period_ref_s: float) -> floa
         return pseudo_spectral_acceleration_g(np.asarray(accel_g, dtype=float), float(dt), period_ref_s)
     finally:
         temp_path.unlink(missing_ok=True)
+
+
+def _seed_sa_for_mdof_record_pair(
+    record_pair: tuple[str, str],
+    period_ref_s: float,
+) -> tuple[float, float, float]:
+    """计算记录对 X、Y 分量以及几何平均谱加速度，单位均为 g。"""
+
+    sa_x = _seed_sa_for_mdof_record(record_pair[0], period_ref_s)
+    sa_y = _seed_sa_for_mdof_record(record_pair[1], period_ref_s)
+    sa_gm = float(np.sqrt(sa_x * sa_y)) if sa_x > 0.0 and sa_y > 0.0 else max(sa_x, sa_y, 1.0e-12)
+    return float(sa_x), float(sa_y), sa_gm
 
 
 def _parse_mdof_array(value: object) -> np.ndarray:
@@ -340,37 +375,96 @@ def _max_array_value(value: object) -> float:
     return float(array.max()) if array.size else 0.0
 
 
+def _array_envelope(value_x: object, value_y: object) -> np.ndarray:
+    """按位置取两个方向数组的绝对值包络。"""
+
+    array_x = np.abs(_parse_mdof_array(value_x))
+    array_y = np.abs(_parse_mdof_array(value_y))
+    if array_x.size == 0:
+        return array_y
+    if array_y.size == 0:
+        return array_x
+    size = max(array_x.size, array_y.size)
+    envelope = np.zeros(size, dtype=float)
+    envelope[: array_x.size] = np.maximum(envelope[: array_x.size], array_x)
+    envelope[: array_y.size] = np.maximum(envelope[: array_y.size], array_y)
+    return envelope
+
+
+def _is_3d_ida_frame(frame: pd.DataFrame) -> bool:
+    """判断 IDA 表是否为 ``IDA_3D`` 的 X/Y 双向输出格式。"""
+
+    return {"EQRecord_X", "EQRecord_Y", "MaxDrift_X", "MaxDrift_Y"}.issubset(frame.columns)
+
+
 def _add_story_columns(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame:
     """从 MDOFModel 的数组列派生绘图和后续汇总常用的逐层 EDP 列。"""
 
-    for idx, row in frame.iterrows():
-        drift = _parse_mdof_array(row.get("MaxDrift"))
-        accel = _parse_mdof_array(row.get("MaxAbsAccel")) / G_FACTOR
-        res_drift = _parse_mdof_array(row.get("ResDrift"))
+    is_3d = _is_3d_ida_frame(frame)
+    derived: dict[str, list[float]] = {}
+    current_row_pos = 0
+
+    def _append(column: str, value: float) -> None:
+        """把派生列先缓存到字典，避免逐格写入造成 DataFrame 碎片化。"""
+
+        if column not in derived:
+            derived[column] = [0.0] * current_row_pos
+        derived[column].append(float(value))
+
+    for current_row_pos, (_, row) in enumerate(frame.iterrows()):
+        if is_3d:
+            drift_x = np.abs(_parse_mdof_array(row.get("MaxDrift_X")))
+            drift_y = np.abs(_parse_mdof_array(row.get("MaxDrift_Y")))
+            drift = _array_envelope(row.get("MaxDrift_X"), row.get("MaxDrift_Y"))
+            accel_x = np.abs(_parse_mdof_array(row.get("MaxAbsAccel_X"))) / G_FACTOR
+            accel_y = np.abs(_parse_mdof_array(row.get("MaxAbsAccel_Y"))) / G_FACTOR
+            accel = _array_envelope(row.get("MaxAbsAccel_X"), row.get("MaxAbsAccel_Y")) / G_FACTOR
+            max_res = max(_max_array_value(row.get("ResDrift_X")), _max_array_value(row.get("ResDrift_Y")))
+        else:
+            drift_x = np.array([], dtype=float)
+            drift_y = np.array([], dtype=float)
+            accel_x = np.array([], dtype=float)
+            accel_y = np.array([], dtype=float)
+            drift = np.abs(_parse_mdof_array(row.get("MaxDrift")))
+            accel = np.abs(_parse_mdof_array(row.get("MaxAbsAccel"))) / G_FACTOR
+            res_drift = _parse_mdof_array(row.get("ResDrift"))
+            max_res = float(np.max(np.abs(res_drift))) if res_drift.size else 0.0
         angle_rotations = _angle_edp_arrays(row, config)
-        max_res = float(np.max(np.abs(res_drift))) if res_drift.size else 0.0
         for story in range(1, config.num_stories + 1):
-            frame.at[idx, f"pid_story_{story}"] = float(abs(drift[story - 1])) if story <= len(drift) else 0.0
-            frame.at[idx, f"pfa_story_{story}_g"] = float(abs(accel[story - 1])) if story <= len(accel) else 0.0
-            frame.at[idx, f"ridr_story_{story}"] = max_res
+            _append(f"pid_story_{story}", float(drift[story - 1]) if story <= len(drift) else 0.0)
+            _append(f"pfa_story_{story}_g", float(accel[story - 1]) if story <= len(accel) else 0.0)
+            _append(f"ridr_story_{story}", max_res)
+            if is_3d:
+                _append(f"pid_story_{story}_x", float(drift_x[story - 1]) if story <= len(drift_x) else 0.0)
+                _append(f"pid_story_{story}_y", float(drift_y[story - 1]) if story <= len(drift_y) else 0.0)
+                _append(f"pfa_story_{story}_x_g", float(accel_x[story - 1]) if story <= len(accel_x) else 0.0)
+                _append(f"pfa_story_{story}_y_g", float(accel_y[story - 1]) if story <= len(accel_y) else 0.0)
             story_angle_values: list[float] = []
             for edp, angle_rotation in angle_rotations.items():
-                value = float(abs(angle_rotation[story - 1])) if story <= len(angle_rotation) else 0.0
-                frame.at[idx, f"angle_rotation_{edp.lower()}_story_{story}"] = value
+                value = float(angle_rotation[story - 1]) if story <= len(angle_rotation) else 0.0
+                _append(f"angle_rotation_{edp.lower()}_story_{story}", value)
                 story_angle_values.append(value)
             if story_angle_values:
-                frame.at[idx, f"angle_rotation_story_{story}"] = max(story_angle_values)
-    return frame
+                _append(f"angle_rotation_story_{story}", max(story_angle_values))
+        expected_len = current_row_pos + 1
+        for values in derived.values():
+            if len(values) < expected_len:
+                values.append(0.0)
+
+    if not derived:
+        return frame
+    derived_frame = pd.DataFrame(derived, index=frame.index)
+    return pd.concat([frame, derived_frame], axis=1)
 
 
 def _failed_mdof_rows(
     config: StudyConfig,
     system: str,
-    record_paths: list[str],
+    record_pairs: list[tuple[str, str]],
     im_values_g: list[float],
     error: Exception,
 ) -> pd.DataFrame:
-    """生成单个或少量失败 IDA 工况的占位结果。
+    """生成单个或少量失败 3D IDA 工况的占位结果。
 
     MDOFModel 在 recorder 后处理阶段偶尔会因为某个楼层文件行数不同而抛出异常。此时
     项目侧把对应 ``record-IM`` 标记为未完成，后续倒塌和损失流程会按失败工况处理，
@@ -379,24 +473,34 @@ def _failed_mdof_rows(
 
     zero_story = np.zeros(config.num_stories, dtype=float)
     rows: list[dict[str, object]] = []
-    for record_path in record_paths:
+    for record_x, record_y in record_pairs:
         for im_value in im_values_g:
             row: dict[str, object] = {
                 "IM": float(im_value),
-                "EQRecord": record_path,
-                "MaxDrift": zero_story.copy(),
-                "MaxAbsAccel": zero_story.copy(),
-                "MaxRelativeAccel": zero_story.copy(),
-                "MaxAbsVel": zero_story.copy(),
-                "ResDrift": zero_story.copy(),
+                "EQRecord_X": record_x,
+                "EQRecord_Y": record_y,
+                "MaxDrift_X": zero_story.copy(),
+                "MaxDrift_Y": zero_story.copy(),
+                "MaxAbsAccel_X": zero_story.copy(),
+                "MaxAbsAccel_Y": zero_story.copy(),
+                "MaxAbsVel_X": zero_story.copy(),
+                "MaxAbsVel_Y": zero_story.copy(),
+                "PGV_X": 0.0,
+                "PGV_Y": 0.0,
+                "ResDrift_X": 0.0,
+                "ResDrift_Y": 0.0,
                 "Iffinish": False,
-                "tCurrent": 0.0,
+                "Iffinish_X": False,
+                "Iffinish_Y": False,
+                "tCurrent_X": 0.0,
+                "tCurrent_Y": 0.0,
                 "TotalTime": 0.0,
                 "analysis_error": str(error),
             }
             if system == "angle_mrf":
                 for edp in angle_rotation_edp_types(config):
-                    row[edp] = zero_story.copy()
+                    row[f"{edp}_X"] = zero_story.copy()
+                    row[f"{edp}_Y"] = zero_story.copy()
             rows.append(row)
     return pd.DataFrame(rows)
 
@@ -415,6 +519,7 @@ def _normalize_mdof_ida(
     record_meta = {str(item.mdof_base_path): item for item in prepared_records}
     record_meta.update({item.mdof_base_path.resolve().as_posix(): item for item in prepared_records})
     seed_sa_cache: dict[str, float] = {}
+    seed_pair_cache: dict[str, tuple[float, float, float]] = {}
 
     def _record_name(value: object) -> str:
         """返回统一的地震动记录名称。"""
@@ -444,18 +549,65 @@ def _normalize_mdof_ida(
             seed_sa_cache[text] = _seed_sa_for_mdof_record(text, period_ref_s)
         return seed_sa_cache[text]
 
+    def _pair_name(row: pd.Series) -> str:
+        """返回 3D IDA 记录对的统一名称。"""
+
+        name_x = _record_name(row.get("EQRecord_X"))
+        name_y = _record_name(row.get("EQRecord_Y"))
+        return name_x if name_x == name_y else f"{name_x}+{name_y}"
+
+    def _seed_pair(row: pd.Series) -> tuple[float, float, float]:
+        """返回 3D IDA 记录对的 X/Y/几何平均原始 Sa。"""
+
+        record_x = str(row.get("EQRecord_X"))
+        record_y = str(row.get("EQRecord_Y"))
+        key = f"{record_x}|{record_y}"
+        if key not in seed_pair_cache:
+            sa_x = _seed_sa(record_x)
+            sa_y = _seed_sa(record_y)
+            sa_gm = float(np.sqrt(sa_x * sa_y)) if sa_x > 0.0 and sa_y > 0.0 else max(sa_x, sa_y, 1.0e-12)
+            seed_pair_cache[key] = (float(sa_x), float(sa_y), sa_gm)
+        return seed_pair_cache[key]
+
     frame["system"] = system
     frame["IM_g"] = frame["IM"].astype(float)
-    frame["record"] = frame["EQRecord"].map(_record_name)
-    frame["seed_sa_g"] = frame["EQRecord"].map(_seed_sa)
-    frame["scale"] = frame["IM_g"] / frame["seed_sa_g"]
     frame["success"] = frame["Iffinish"].astype(bool)
-    frame["max_pid"] = frame["MaxDrift"].map(_max_array_value)
-    frame["max_ridr"] = frame["ResDrift"].map(_max_array_value)
-    frame["max_pfa_g"] = frame["MaxAbsAccel"].map(_max_array_value) / G_FACTOR
+    if _is_3d_ida_frame(frame):
+        pair_seed = frame.apply(_seed_pair, axis=1)
+        frame["record_x"] = frame["EQRecord_X"].map(_record_name)
+        frame["record_y"] = frame["EQRecord_Y"].map(_record_name)
+        frame["record"] = frame.apply(_pair_name, axis=1)
+        frame["seed_sa_x_g"] = [value[0] for value in pair_seed]
+        frame["seed_sa_y_g"] = [value[1] for value in pair_seed]
+        frame["seed_sa_g"] = [value[2] for value in pair_seed]
+        frame["scale"] = frame["IM_g"] / frame["seed_sa_g"]
+        frame["max_pid_x"] = frame["MaxDrift_X"].map(_max_array_value)
+        frame["max_pid_y"] = frame["MaxDrift_Y"].map(_max_array_value)
+        frame["max_pid"] = frame[["max_pid_x", "max_pid_y"]].max(axis=1)
+        frame["max_ridr_x"] = frame["ResDrift_X"].map(_max_array_value)
+        frame["max_ridr_y"] = frame["ResDrift_Y"].map(_max_array_value)
+        frame["max_ridr"] = frame[["max_ridr_x", "max_ridr_y"]].max(axis=1)
+        frame["max_pfa_x_g"] = frame["MaxAbsAccel_X"].map(_max_array_value) / G_FACTOR
+        frame["max_pfa_y_g"] = frame["MaxAbsAccel_Y"].map(_max_array_value) / G_FACTOR
+        frame["max_pfa_g"] = frame[["max_pfa_x_g", "max_pfa_y_g"]].max(axis=1)
+        frame["source_backend"] = "MDOFModel.IDA3DAnalysis"
+    else:
+        frame["record"] = frame["EQRecord"].map(_record_name)
+        frame["seed_sa_g"] = frame["EQRecord"].map(_seed_sa)
+        frame["scale"] = frame["IM_g"] / frame["seed_sa_g"]
+        frame["max_pid"] = frame["MaxDrift"].map(_max_array_value)
+        frame["max_ridr"] = frame["ResDrift"].map(_max_array_value)
+        frame["max_pfa_g"] = frame["MaxAbsAccel"].map(_max_array_value) / G_FACTOR
+        frame["source_backend"] = "MDOFModel.IDAAnalysis"
     frame["collapse"] = (~frame["success"]) | (frame["max_pid"] >= config.loss.collapse_drift_ratio)
     if system == "angle_mrf":
-        if set(angle_rotation_edp_types(config)).issubset(frame.columns):
+        edp_types = angle_rotation_edp_types(config)
+        has_angle_edp = (
+            all(f"{edp}_X" in frame.columns and f"{edp}_Y" in frame.columns for edp in edp_types)
+            if _is_3d_ida_frame(frame)
+            else set(edp_types).issubset(frame.columns)
+        )
+        if has_angle_edp:
             frame["max_hinge_rotation"] = frame.apply(lambda row: _max_angle_rotation_from_row(row, config), axis=1)
             frame["ida_edp_schema"] = ANGLE_IDA_SCHEMA
         else:
@@ -464,19 +616,25 @@ def _normalize_mdof_ida(
     else:
         frame["max_hinge_rotation"] = 0.0
         frame["ida_edp_schema"] = BASE_IDA_SCHEMA
-    frame["source_backend"] = "MDOFModel.IDAAnalysis"
     return _add_story_columns(frame, config)
 
 
 def _prepared_subset(
     prepared_map: dict[str, PreparedRecord],
-    record_paths: list[str],
+    record_pairs: list[tuple[str, str]],
 ) -> list[PreparedRecord] | None:
     """返回当前记录集合对应的自备地震动元数据；FEMA 默认记录返回 ``None``。"""
 
     if not prepared_map:
         return None
-    return [prepared_map[path] for path in record_paths if path in prepared_map]
+    subset: list[PreparedRecord] = []
+    seen: set[str] = set()
+    for record_x, record_y in record_pairs:
+        for path in (record_x, record_y):
+            if path in prepared_map and path not in seen:
+                subset.append(prepared_map[path])
+                seen.add(path)
+    return subset
 
 
 def _run_mdof_ida_group(
@@ -484,58 +642,58 @@ def _run_mdof_ida_group(
     system: str,
     period_ref_s: float,
     im_values_g: list[float],
-    record_paths: list[str],
+    record_pairs: list[tuple[str, str]],
     prepared_map: dict[str, PreparedRecord],
 ) -> pd.DataFrame:
-    """运行一组拥有相同缺失 IM 的 IDA，并在异常时自动隔离失败工况。
+    """运行一组拥有相同缺失 IM 的 3D IDA，并在异常时自动隔离失败工况。
 
     正常路径保持多记录并行；若 MDOFModel 某个 worker 抛出异常，则先按记录拆分重试，
     若单条记录仍失败，再按 IM 拆分，最终只把真正异常的单点写为失败样本。
     """
 
-    if not record_paths or not im_values_g:
+    if not record_pairs or not im_values_g:
         return pd.DataFrame()
     try:
         wrapper = create_general_model_wrapper(config, system)
-        analyzer = mdof_ida.IDAAnalysis(wrapper)
+        analyzer = mdof_ida_3d.IDA3DAnalysis(wrapper)
         raw = analyzer.Analyze(
             IM_list=[float(value) for value in im_values_g],
             period=float(period_ref_s),
-            EQRecordfile_list=record_paths,
+            EQRecordfile_pair_list=record_pairs,
             DeltaT="AsInRecord",
-            NumPool=min(max(1, config.ida_num_pool), len(record_paths)),
+            NumPool=min(max(1, config.ida_num_pool), len(record_pairs)),
             ExtraEDP=_extra_edp_for_system(system, config),
         )
         return _normalize_mdof_ida(
             raw,
             config,
             system,
-            _prepared_subset(prepared_map, record_paths),
+            _prepared_subset(prepared_map, record_pairs),
             period_ref_s,
         )
     except Exception as error:
-        if len(record_paths) > 1:
+        if len(record_pairs) > 1:
             print(f"IDA 并行组失败，改为逐条记录隔离：{error}")
             frames = [
-                _run_mdof_ida_group(config, system, period_ref_s, im_values_g, [record_path], prepared_map)
-                for record_path in record_paths
+                _run_mdof_ida_group(config, system, period_ref_s, im_values_g, [record_pair], prepared_map)
+                for record_pair in record_pairs
             ]
             return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
         if len(im_values_g) > 1:
-            record_name = _record_name_from_path(record_paths[0])
+            record_name = _record_pair_name(record_pairs[0])
             print(f"IDA 记录 {record_name} 失败，改为逐 IM 隔离：{error}")
             frames = [
-                _run_mdof_ida_group(config, system, period_ref_s, [im_value], record_paths, prepared_map)
+                _run_mdof_ida_group(config, system, period_ref_s, [im_value], record_pairs, prepared_map)
                 for im_value in im_values_g
             ]
             return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-        print(f"IDA 工况失败并标记为未完成：{_record_name_from_path(record_paths[0])}, IM={im_values_g[0]:.3f}g")
-        raw = _failed_mdof_rows(config, system, record_paths, im_values_g, error)
+        print(f"IDA 工况失败并标记为未完成：{_record_pair_name(record_pairs[0])}, IM={im_values_g[0]:.3f}g")
+        raw = _failed_mdof_rows(config, system, record_pairs, im_values_g, error)
         return _normalize_mdof_ida(
             raw,
             config,
             system,
-            _prepared_subset(prepared_map, record_paths),
+            _prepared_subset(prepared_map, record_pairs),
             period_ref_s,
         )
 
@@ -544,6 +702,14 @@ def _record_name_from_path(record_path: str) -> str:
     """从 MDOFModel 使用的不带扩展名路径中提取记录名。"""
 
     return Path(str(record_path)).stem
+
+
+def _record_pair_name(record_pair: tuple[str, str]) -> str:
+    """从 X/Y 记录对中生成缓存和图表使用的记录名称。"""
+
+    name_x = _record_name_from_path(record_pair[0])
+    name_y = _record_name_from_path(record_pair[1])
+    return name_x if name_x == name_y else f"{name_x}+{name_y}"
 
 
 def _ida_case_index_from_frame(frame: pd.DataFrame) -> pd.MultiIndex:
@@ -566,15 +732,22 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     """判断单行 IDA 结果是否满足当前体系需要的 EDP schema。"""
 
     system = str(row.get("system", ""))
+    if not {"EQRecord_X", "EQRecord_Y", "MaxDrift_X", "MaxDrift_Y"}.issubset(row.index):
+        return False
     if system != "angle_mrf":
-        return True
+        return str(row.get("ida_edp_schema", "")) == BASE_IDA_SCHEMA
     if str(row.get("ida_edp_schema", "")) != ANGLE_IDA_SCHEMA:
         return False
     for edp in angle_rotation_edp_types(config):
-        if edp not in row.index:
+        if f"{edp}_X" not in row.index or f"{edp}_Y" not in row.index:
             return False
-        rotation = _parse_mdof_array(row.get(edp))
-        if rotation.size < config.num_stories or not np.all(np.isfinite(rotation[: config.num_stories])):
+        rotation_x = _parse_mdof_array(row.get(f"{edp}_X"))
+        rotation_y = _parse_mdof_array(row.get(f"{edp}_Y"))
+        if rotation_x.size < config.num_stories or rotation_y.size < config.num_stories:
+            return False
+        if not np.all(np.isfinite(rotation_x[: config.num_stories])):
+            return False
+        if not np.all(np.isfinite(rotation_y[: config.num_stories])):
             return False
     return True
 
@@ -582,8 +755,8 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
 def _reusable_ida_case_index_from_frame(frame: pd.DataFrame, config: StudyConfig) -> pd.MultiIndex:
     """提取当前代码可复用的 IDA 工况索引。
 
-    普通 MRF 的旧结果仍可复用；角钢 MRF 必须包含当前 ``PRA1`` 至 ``PRA8`` 转角 EDP schema，
-    以避免继续使用过去以 ``max_pid`` 代理角钢转角的缓存。
+    两个体系都必须使用当前 3D IDA schema；角钢 MRF 还必须包含当前 ``PRA1`` 至
+    ``PRA8`` 的 X/Y 双向转角 EDP，以避免继续使用旧的二维缓存或转角代理结果。
     """
 
     if frame.empty or not {"system", "record", "IM_g"}.issubset(frame.columns):
@@ -640,8 +813,8 @@ def expected_ida_case_index(config: StudyConfig) -> pd.MultiIndex:
     for system in config.systems:
         if _use_fema_p695_default_records(config):
             record_names = [
-                _record_name_from_path(path)
-                for path in _default_fema_p695_record_paths(config.ida_max_records)
+                _record_pair_name(pair)
+                for pair in _default_fema_p695_record_pairs(config.ida_max_records)
             ]
         else:
             records = select_seed_records(config, system, level="SLE", max_records=config.ida_max_records)
@@ -684,9 +857,9 @@ def run_ida(
 ) -> pd.DataFrame:
     """运行两个结构体系的 IDA 分析。
 
-    本函数参考 MDOFModel 的 ``Example4_GeneralModel_IDA``，用
-    ``GeneralModelWrapper`` 操纵既有 OpenSeesPy 模型，用 ``IDAAnalysis``
-    负责记录缩放、逐 IM 分析和 EDP 提取。
+    本函数参考 MDOFModel 的 ``IDA_3D`` 接口，用 ``GeneralModelWrapper`` 操纵既有
+    OpenSeesPy 平面模型。每个 FEMA P-695 记录对会分别施加 X、Y 两个分量，IM 取两
+    个分量在参考周期处谱加速度的几何平均值。
     """
 
     frames: list[pd.DataFrame] = []
@@ -699,13 +872,13 @@ def run_ida(
     for system in config.systems:
         if _use_fema_p695_default_records(config):
             prepared = None
-            record_paths = _default_fema_p695_record_paths(max_records)
-            record_names = [_record_name_from_path(path) for path in record_paths]
+            record_pairs = _default_fema_p695_record_pairs(max_records)
+            record_names = [_record_pair_name(pair) for pair in record_pairs]
         else:
             prepared = prepare_mdof_records(config, system, period_ref_s, max_records)
             if not prepared:
                 continue
-            record_paths = [str(item.mdof_base_path) for item in prepared]
+            record_pairs = [(str(item.mdof_base_path), str(item.mdof_base_path)) for item in prepared]
             record_names = [item.source.name for item in prepared]
 
         current_existing = pd.concat(frames, ignore_index=True) if frames else existing
@@ -715,21 +888,21 @@ def run_ida(
 
         # MDOFModel 对同一次 Analyze 调用使用同一组 IM_list。这里按“缺失 IM 组合”
         # 组织记录，避免把已有的旧 IM 点重复计算一遍。
-        pending_by_im: dict[tuple[float, ...], list[str]] = {}
-        for path, name in zip(record_paths, record_names):
+        pending_by_im: dict[tuple[float, ...], list[tuple[str, str]]] = {}
+        for record_pair, name in zip(record_pairs, record_names):
             missing_ims = tuple(missing_by_record.get(str(name), []))
             if missing_ims:
-                pending_by_im.setdefault(missing_ims, []).append(path)
+                pending_by_im.setdefault(missing_ims, []).append(record_pair)
 
         prepared_map = {str(item.mdof_base_path): item for item in prepared} if prepared is not None else {}
-        for missing_ims, pending_paths in pending_by_im.items():
+        for missing_ims, pending_pairs in pending_by_im.items():
             frames.append(
                 _run_mdof_ida_group(
                     config=config,
                     system=system,
                     period_ref_s=period_ref_s,
                     im_values_g=[float(value) for value in missing_ims],
-                    record_paths=pending_paths,
+                    record_pairs=pending_pairs,
                     prepared_map=prepared_map,
                 )
             )
