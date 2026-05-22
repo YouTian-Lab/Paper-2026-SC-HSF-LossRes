@@ -141,8 +141,15 @@ def _structural_cmp_for_mdof(config: StudyConfig, system: str) -> pd.DataFrame:
     return PelicunLossAssessment.make_struct_cmp(cmp_ids, locs, dirs, qtys, units)
 
 
-def _system_ida_csv(ida: pd.DataFrame, system: str, output_dir: Path) -> Path:
-    """把单个结构体系的 IDA 结果写成 MDOFModel 损失模块可直接读取的 CSV。"""
+def _system_ida_csv(config: StudyConfig, ida: pd.DataFrame, system: str, output_dir: Path) -> Path:
+    """把单个结构体系的 IDA 结果写成 MDOFModel 损失模块可直接读取的 CSV。
+
+    参数:
+        config: 研究配置对象，用于确定角钢框架自定义转角 EDP 名称。
+        ida: 当前可用于损失评估的 IDA 结果表。
+        system: 结构体系名称。
+        output_dir: 写出 MDOFModel IDA CSV 的目录。
+    """
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "IDA_results.csv"
@@ -229,6 +236,66 @@ def _repair_dv_column_component_id(column: str, prefix: str) -> str:
     return column.removeprefix(marker).split("-", maxsplit=1)[0]
 
 
+def _safe_case_value(value: float, digits: int) -> str:
+    """把浮点工况参数转换为目录名中使用的安全字符串。"""
+
+    return f"{float(value):.{digits}f}".replace(".", "p")
+
+
+def pelicun_case_output_dir(
+    system: str,
+    im_value: float,
+    angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
+) -> Path:
+    """返回当前命名规则下的 pelicun 单个损失工况输出目录。"""
+
+    output_root = project_root() / "tmp" / "mdof_pelicun" / system
+    safe_im = _safe_case_value(im_value, 3)
+    if system == "angle_mrf":
+        safe_cost_factor = _safe_case_value(angle_cost_factor, 2)
+        safe_time_factor = _safe_case_value(angle_time_factor, 2)
+        return output_root / f"IM_{safe_im}g_cost_{safe_cost_factor}_time_{safe_time_factor}"
+    return output_root / f"IM_{safe_im}g"
+
+
+def _pelicun_case_output_candidates(
+    system: str,
+    im_value: float,
+    angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
+) -> list[Path]:
+    """返回当前和旧版命名规则下可能存在的 pelicun 输出目录。"""
+
+    preferred = pelicun_case_output_dir(system, im_value, angle_cost_factor, angle_time_factor)
+    if system != "angle_mrf":
+        return [preferred]
+
+    output_root = project_root() / "tmp" / "mdof_pelicun" / system
+    safe_im = _safe_case_value(im_value, 3)
+    safe_cost_factor = _safe_case_value(angle_cost_factor, 2)
+    return [
+        preferred,
+        output_root / f"IM_{safe_im}g_factor_{safe_cost_factor}",
+        output_root / f"IM_{safe_im}g",
+    ]
+
+
+def _existing_pelicun_case_output_dir(
+    system: str,
+    im_value: float,
+    angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
+) -> Path:
+    """优先返回已有分组损失文件的 pelicun 输出目录。"""
+
+    candidates = _pelicun_case_output_candidates(system, im_value, angle_cost_factor, angle_time_factor)
+    for candidate in candidates:
+        if (candidate / "output" / "DV_repair_grp.zip").exists():
+            return candidate
+    return candidates[0]
+
+
 def _grouped_repair_columns(group: pd.DataFrame, prefix: str, structural_ids: set[str]) -> dict[str, list]:
     """按结构、非结构和替换状态划分 pelicun 分组 DV 列。"""
 
@@ -303,6 +370,81 @@ def _pelicun_repair_breakdown(config: StudyConfig, system: str, output_dir: Path
         if "irreparable" in summary.columns:
             result["irreparable"] = _fit_sample_array(summary["irreparable"], sample_count) > 0.5
     return result
+
+
+def component_repair_cost_contributions(
+    config: StudyConfig,
+    system: str,
+    im_value: float,
+    angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
+) -> pd.DataFrame:
+    """读取 pelicun 分组输出，按构件 ID 汇总平均维修费用贡献。
+
+    参数:
+        config: 研究配置对象。
+        system: 结构体系名称。
+        im_value: 目标 IDA 强度点，单位为 g。
+        angle_cost_factor: 角钢构件费用敏感性系数。
+        angle_time_factor: 角钢构件工期敏感性系数。
+
+    返回:
+        包含 ``component_id``、``category``、``mean_repair_cost_usd`` 等列的表格。
+        这里只统计构件维修费用，不把倒塌重建和不可修复重建列计入构件贡献。
+    """
+
+    output_dir = _existing_pelicun_case_output_dir(system, im_value, angle_cost_factor, angle_time_factor)
+    group = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_grp.zip", compression="zip")
+    columns = [
+        "system",
+        "IM_g",
+        "angle_cost_factor",
+        "angle_time_factor",
+        "component_id",
+        "category",
+        "mean_repair_cost_usd",
+        "output_dir",
+    ]
+    if group.empty:
+        return pd.DataFrame(columns=columns)
+
+    structural_ids = _explicit_structural_component_ids(config, system)
+    rows = []
+    for column in group.columns:
+        column_text = str(column)
+        if not column_text.startswith("Cost-") or column_text.startswith("Cost-replacement-"):
+            continue
+        component_id = _repair_dv_column_component_id(column_text, "Cost")
+        if not component_id:
+            continue
+        mean_cost = float(group[column].mean())
+        if not np.isfinite(mean_cost):
+            mean_cost = 0.0
+        category = "structural" if component_id in structural_ids else "nonstructural"
+        rows.append(
+            {
+                "system": system,
+                "IM_g": float(im_value),
+                "angle_cost_factor": float(angle_cost_factor),
+                "angle_time_factor": float(angle_time_factor),
+                "component_id": component_id,
+                "category": category,
+                "mean_repair_cost_usd": mean_cost,
+                "output_dir": str(output_dir),
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    contribution = pd.DataFrame(rows)
+    return (
+        contribution.groupby(
+            ["system", "IM_g", "angle_cost_factor", "angle_time_factor", "component_id", "category", "output_dir"],
+            as_index=False,
+        )["mean_repair_cost_usd"]
+        .sum()
+        .loc[:, columns]
+    )
 
 
 def _aggregate_to_loss_rows(
@@ -483,7 +625,7 @@ def _run_system_loss(
 
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
     collapse_source = collapse_ida if collapse_ida is not None else ida
-    ida_csv = _system_ida_csv(collapse_source, system, output_root)
+    ida_csv = _system_ida_csv(config, collapse_source, system, output_root)
     filtered_csv, collapse_median, collapse_logstd = _collapse_info(config, ida_csv, output_root)
     filtered = pd.read_csv(filtered_csv)
     if filtered.empty:
@@ -520,13 +662,9 @@ def _run_system_loss(
         dynamic_ncols=True,
     ):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
-        safe_im = f"{float(im_value):.3f}".replace(".", "p")
-        safe_cost_factor = f"{float(cost_factor):.2f}".replace(".", "p")
-        safe_time_factor = f"{float(time_factor):.2f}".replace(".", "p")
-        output_dir = output_root / f"IM_{safe_im}g"
+        output_dir = pelicun_case_output_dir(system, im_value, cost_factor, time_factor)
         custom_components = None
         if system == "angle_mrf":
-            output_dir = output_root / f"IM_{safe_im}g_cost_{safe_cost_factor}_time_{safe_time_factor}"
             custom_components = custom_angle_components_for_mdof(
                 config,
                 float(cost_factor),

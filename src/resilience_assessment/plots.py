@@ -21,6 +21,7 @@ from scipy.stats import norm
 from MDOFModel.analysis import Collapse
 
 from .config import StudyConfig
+from .loss import component_repair_cost_contributions
 from .utils import project_root
 
 
@@ -29,6 +30,8 @@ DEFAULT_FIGURE_SIZE_CM = (10.0, 8.0)
 DEFAULT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in DEFAULT_FIGURE_SIZE_CM)
 WIDE_FIGURE_SIZE_CM = (16.0, 8.0)
 WIDE_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in WIDE_FIGURE_SIZE_CM)
+COMPONENT_FIGURE_SIZE_CM = (18.0, 8.0)
+COMPONENT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in COMPONENT_FIGURE_SIZE_CM)
 DEFAULT_FONT_SIZE_PT = 10
 
 BASE_COLORS = {
@@ -58,6 +61,14 @@ TIME_STACK_COLUMNS = [
     ("replacement_time_collapse_days", "Collapse replacement", BASE_COLORS["purple"]),
     ("replacement_time_irreparable_days", "Irreparable replacement", BASE_COLORS["green"]),
 ]
+COMPONENT_CATEGORY_COLORS = {
+    "structural": BASE_COLORS["gold"],
+    "nonstructural": BASE_COLORS["blue"],
+}
+COMPONENT_CATEGORY_LABELS = {
+    "structural": "Structural components",
+    "nonstructural": "Nonstructural components",
+}
 LEGACY_FIGURE_NAMES = {
     "ida_curves.pdf",
     "ida_curves_mrf.pdf",
@@ -78,6 +89,9 @@ LEGACY_FIGURE_NAMES = {
     "11_repair_cost_exceedance.pdf",
     "12_mean_annual_loss.pdf",
     "13_resilience_index.pdf",
+    "15_drift_profile_SLE.pdf",
+    "15_drift_profile_DBE.pdf",
+    "15_drift_profile_MCE.pdf",
 }
 
 
@@ -175,7 +189,7 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         path = out / name
         if path.exists():
             path.unlink()
-    for pattern in ("drift_profile_*.pdf", "14_drift_profile_*.pdf"):
+    for pattern in ("drift_profile_*.pdf", "14_drift_profile_*.pdf", "15_drift_profile_*.pdf"):
         for path in out.glob(pattern):
             path.unlink()
 
@@ -530,6 +544,141 @@ def _external_legend(ax: plt.Axes, handles: list, *, anchor_x: float = 1.16) -> 
     )
 
 
+def _component_label(component_id: str) -> str:
+    """把较长的构件 ID 压缩为适合直方图横轴的标签。"""
+
+    text = str(component_id)
+    if text.startswith("CUSTOM.REPLACEABLE_ANGLE."):
+        return text.replace("CUSTOM.REPLACEABLE_ANGLE.", "Angle ")
+    if text == "CUSTOM.REPLACEABLE_ANGLE":
+        return "Angle hinge"
+    return text
+
+
+def _design_level_targets(config: StudyConfig, im_values: list[float]) -> list[dict[str, float | str]]:
+    """读取危险性锚点，并匹配最接近的已有损失 IM 点。"""
+
+    anchors_path = project_root() / "results" / "hazard_anchors.csv"
+    if not anchors_path.exists() or not im_values:
+        return []
+    anchors = pd.read_csv(anchors_path)
+    required = {"level", "sa_g", "annual_frequency"}
+    if not required.issubset(anchors.columns):
+        return []
+
+    im_array = np.asarray(im_values, dtype=float)
+    targets: list[dict[str, float | str]] = []
+    anchors_by_level = {str(row.level): row for row in anchors.itertuples(index=False)}
+    ordered_levels = [level for level in config.levels if level in anchors_by_level]
+    for level in ordered_levels:
+        row = anchors_by_level[level]
+        target_sa = float(row.sa_g)
+        selected_im = float(im_array[np.argmin(np.abs(im_array - target_sa))])
+        annual_frequency = float(row.annual_frequency)
+        return_period = int(round(1.0 / annual_frequency)) if annual_frequency > 0.0 else 0
+        targets.append(
+            {
+                "level": level,
+                "target_sa_g": target_sa,
+                "selected_im_g": selected_im,
+                "return_period_year": return_period,
+            }
+        )
+    return targets
+
+
+def _plot_component_contribution_axis(
+    ax: plt.Axes,
+    contribution: pd.DataFrame,
+    system: str,
+) -> None:
+    """绘制单个结构体系的构件维修费用贡献直方图。
+
+    横坐标保留 pelicun 分组输出中出现的全部构件，即使该水准下均值损失为 0。
+    """
+
+    ax.set_title(_system_label(system))
+    if contribution.empty:
+        ax.text(0.5, 0.5, "No component data", ha="center", va="center", transform=ax.transAxes)
+        ax.set_xticks([])
+        return
+
+    summary = (
+        contribution.groupby("component_id", as_index=False)
+        .agg(
+            mean_repair_cost_usd=("mean_repair_cost_usd", "sum"),
+            category=("category", lambda values: "structural" if "structural" in set(values) else "nonstructural"),
+        )
+    )
+    # 结构构件放在横坐标最左侧；每一类内部仍按平均损失从大到小排列。
+    summary["category_order"] = summary["category"].map({"structural": 0, "nonstructural": 1}).fillna(2)
+    summary = summary.sort_values(
+        ["category_order", "mean_repair_cost_usd", "component_id"],
+        ascending=[True, False, True],
+    )
+    x = np.arange(len(summary), dtype=float)
+    colors = [COMPONENT_CATEGORY_COLORS.get(category, BASE_COLORS["green"]) for category in summary["category"]]
+    edges = [_darken(color, 0.50) for color in colors]
+    ax.bar(
+        x,
+        summary["mean_repair_cost_usd"].to_numpy(dtype=float) / 1000.0,
+        width=0.72,
+        color=colors,
+        edgecolor=edges,
+        linewidth=0.35,
+    )
+    ax.set_xticks(x)
+    ax.set_xticklabels([_component_label(component_id) for component_id in summary["component_id"]], rotation=90, ha="center")
+    ax.tick_params(axis="x", labelsize=6.5)
+    ax.margins(x=0.01)
+
+
+def _plot_component_loss_contributions(
+    config: StudyConfig,
+    systems: list[str],
+    im_values: list[float],
+    out: Path,
+) -> None:
+    """绘制 SLE、DBE、MCE 下的构件维修费用贡献图。"""
+
+    targets = _design_level_targets(config, im_values)
+    if not targets:
+        return
+
+    order = {"SLE": 15, "DBE": 16, "MCE": 17}
+    for index, target in enumerate(targets, start=15):
+        level = str(target["level"])
+        selected_im = float(target["selected_im_g"])
+        return_period = int(target["return_period_year"])
+        fig, axes = plt.subplots(1, len(systems), figsize=COMPONENT_FIGURE_SIZE_IN, sharey=True)
+        if len(systems) == 1:
+            axes = np.asarray([axes])
+        for ax, system in zip(axes, systems):
+            contribution = component_repair_cost_contributions(
+                config,
+                system,
+                selected_im,
+                angle_cost_factor=1.0,
+                angle_time_factor=1.0,
+            )
+            _plot_component_contribution_axis(ax, contribution, system)
+            ax.set_xlabel("Component")
+        axes[0].set_ylabel("Mean repair cost (kUSD)")
+        title = (
+            f"{level} ({return_period}-year, target "
+            rf"$S_a$ = {float(target['target_sa_g']):.3f} g, analyzed IM = {selected_im:.3f} g)"
+        )
+        fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT)
+        handles = [
+            Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=COMPONENT_CATEGORY_LABELS[category])
+            for category, color in COMPONENT_CATEGORY_COLORS.items()
+        ]
+        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.96), ncol=2, frameon=False)
+        fig.subplots_adjust(left=0.09, right=0.98, bottom=0.33, top=0.78, wspace=0.18)
+        figure_order = order.get(level, index)
+        _save(fig, out / f"{figure_order}_component_loss_contribution_{level}.pdf", tight_layout=False)
+
+
 def _plot_mean_repair_time(
     config: StudyConfig,
     base: pd.DataFrame,
@@ -636,6 +785,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         _external_legend(ax, component_handles + system_handles + probability_handles)
         _save(fig, out / "10_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
         _plot_mean_repair_time(config, base, systems, im_values, out)
+        _plot_component_loss_contributions(config, systems, im_values, out)
 
     if not resilience.empty:
         fig, ax = _subplots()
@@ -712,7 +862,7 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
         ax.set_ylabel("Story")
         ax.set_yticks(range(1, config.num_stories + 1))
         ax.legend(frameon=False)
-        _save(fig, out / f"15_drift_profile_{level}.pdf")
+        _save(fig, out / f"18_drift_profile_{level}.pdf")
 
 
 def create_design_level_figures(config: StudyConfig) -> None:
