@@ -52,7 +52,7 @@ class CustomAngleModel:
     limit_states: tuple[float, ...] = (0.006, 0.015, 0.035)
     beta: float = 0.40
     base_cost_usd: tuple[float, ...] = (250.0, 1000.0, 1800.0)
-    base_time_days: tuple[float, ...] = (0.08, 0.25, 0.70)
+    base_time_days: tuple[float, ...] = (0.15, 0.50, 1.00)
 
 
 def _story_range(config: StudyConfig) -> str:
@@ -245,10 +245,11 @@ def component_assignment_frame(config: StudyConfig, system: str) -> pd.DataFrame
 
 def custom_angle_model(
     angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
     component_id: str = CUSTOM_ANGLE_COMPONENT_ID,
     edp_type: str = ANGLE_ROTATION_EDP_TYPES[0],
 ) -> CustomAngleModel:
-    """返回按敏感性系数缩放后的自定义角钢参数。"""
+    """返回按独立费用系数和工期系数缩放后的自定义角钢参数。"""
 
     base = CustomAngleModel()
     return CustomAngleModel(
@@ -259,11 +260,15 @@ def custom_angle_model(
         limit_states=base.limit_states,
         beta=base.beta,
         base_cost_usd=tuple(angle_cost_factor * value for value in base.base_cost_usd),
-        base_time_days=tuple(angle_cost_factor * value for value in base.base_time_days),
+        base_time_days=tuple(angle_time_factor * value for value in base.base_time_days),
     )
 
 
-def custom_angle_components_for_mdof(config: StudyConfig, angle_cost_factor: float = 1.0) -> pd.DataFrame:
+def custom_angle_components_for_mdof(
+    config: StudyConfig,
+    angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
+) -> pd.DataFrame:
     """生成 MDOFModel ``LossAssessment(CustomComponents=...)`` 需要的角钢构件表。
 
     每层、每方向、每个梁端位置输入一行位置化自定义构件，需求类型为 IDA 中的
@@ -289,6 +294,7 @@ def custom_angle_components_for_mdof(config: StudyConfig, angle_cost_factor: flo
     for component in angle_components(config):
         model = custom_angle_model(
             angle_cost_factor=angle_cost_factor,
+            angle_time_factor=angle_time_factor,
             component_id=component.component_id,
             edp_type=component.edp_type,
         )

@@ -24,7 +24,7 @@ from .config import StudyConfig
 from .utils import project_root
 
 M2_TO_FT2 = 10.7639104167
-LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_cost_v2"
+LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_cost_time_v3"
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",
@@ -64,6 +64,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
             "collapse_drift_ratio": config.loss.collapse_drift_ratio,
             "irreparable_residual_drift_ratio": config.loss.irreparable_residual_drift_ratio,
             "angle_cost_factor_scenarios": config.loss.angle_cost_factor_scenarios,
+            "angle_time_factor_scenarios": config.loss.angle_time_factor_scenarios,
             "samples_per_case": config.loss.samples_per_case,
         },
         "components": {
@@ -295,7 +296,8 @@ def _aggregate_to_loss_rows(
     aggregate: pd.DataFrame,
     system: str,
     im_value: float,
-    factor: float,
+    cost_factor: float,
+    time_factor: float,
     source_record_count: int,
     output_dir: Path,
 ) -> pd.DataFrame:
@@ -387,7 +389,8 @@ def _aggregate_to_loss_rows(
                 "system": system,
                 "record": f"pelicun_sample_{sample_index:04d}",
                 "IM_g": float(im_value),
-                "angle_cost_factor": float(factor),
+                "angle_cost_factor": float(cost_factor),
+                "angle_time_factor": float(time_factor),
                 "collapse": bool(breakdown["collapse"][sample_index]),
                 "irreparable": bool(breakdown["irreparable"][sample_index]),
                 "repair_cost_total_usd": float(cost),
@@ -414,7 +417,8 @@ def _replacement_loss_rows(
     config: StudyConfig,
     system: str,
     im_value: float,
-    factor: float,
+    cost_factor: float,
+    time_factor: float,
     sample_count: int,
     source_record_count: int,
 ) -> pd.DataFrame:
@@ -427,7 +431,8 @@ def _replacement_loss_rows(
                 "system": system,
                 "record": f"replacement_sample_{sample_index:04d}",
                 "IM_g": float(im_value),
-                "angle_cost_factor": float(factor),
+                "angle_cost_factor": float(cost_factor),
+                "angle_time_factor": float(time_factor),
                 "collapse": True,
                 "irreparable": True,
                 "repair_cost_total_usd": config.building.replacement_cost_usd,
@@ -487,74 +492,92 @@ def _run_system_loss(
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
         if ida_group.empty:
             continue
-        factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
-        for factor in factors:
-            safe_im = f"{float(im_value):.3f}".replace(".", "p")
-            safe_factor = f"{float(factor):.2f}".replace(".", "p")
-            output_dir = output_root / f"IM_{safe_im}g"
-            custom_components = None
-            if system == "angle_mrf":
-                output_dir = output_root / f"IM_{safe_im}g_factor_{safe_factor}"
-                custom_components = custom_angle_components_for_mdof(config, float(factor))
-
-            try:
-                results = assessment.LossAssessment(
-                    IdaCsv=filtered_csv,
-                    ImLevel=float(im_value),
-                    StructuralCmp=struct_cmp,
-                    CustomComponents=custom_components,
-                    ReplacementCost=config.building.replacement_cost_usd,
-                    ReplacementTime=config.building.replacement_time_days,
-                    CollapseMedian=collapse_median,
-                    CollapseLogStd=collapse_logstd,
-                    OutputDir=str(output_dir),
-                )
-                aggregate = results["AggLoss"]
-            except Exception:
-                aggregate = pd.DataFrame()
-
-            if aggregate.empty:
-                frames.append(
-                    _replacement_loss_rows(
+        cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
+        time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
+        for cost_factor in cost_factors:
+            for time_factor in time_factors:
+                safe_im = f"{float(im_value):.3f}".replace(".", "p")
+                safe_cost_factor = f"{float(cost_factor):.2f}".replace(".", "p")
+                safe_time_factor = f"{float(time_factor):.2f}".replace(".", "p")
+                output_dir = output_root / f"IM_{safe_im}g"
+                custom_components = None
+                if system == "angle_mrf":
+                    output_dir = output_root / f"IM_{safe_im}g_cost_{safe_cost_factor}_time_{safe_time_factor}"
+                    custom_components = custom_angle_components_for_mdof(
                         config,
-                        system,
-                        float(im_value),
-                        float(factor),
-                        config.loss.samples_per_case,
-                        len(ida_group),
+                        float(cost_factor),
+                        float(time_factor),
                     )
-                )
-            else:
-                frames.append(
-                    _aggregate_to_loss_rows(
-                        config,
-                        aggregate,
-                        system,
-                        float(im_value),
-                        float(factor),
-                        len(ida_group),
-                        output_dir,
+
+                try:
+                    results = assessment.LossAssessment(
+                        IdaCsv=filtered_csv,
+                        ImLevel=float(im_value),
+                        StructuralCmp=struct_cmp,
+                        CustomComponents=custom_components,
+                        ReplacementCost=config.building.replacement_cost_usd,
+                        ReplacementTime=config.building.replacement_time_days,
+                        CollapseMedian=collapse_median,
+                        CollapseLogStd=collapse_logstd,
+                        OutputDir=str(output_dir),
                     )
-                )
+                    aggregate = results["AggLoss"]
+                except Exception:
+                    aggregate = pd.DataFrame()
+
+                if aggregate.empty:
+                    frames.append(
+                        _replacement_loss_rows(
+                            config,
+                            system,
+                            float(im_value),
+                            float(cost_factor),
+                            float(time_factor),
+                            config.loss.samples_per_case,
+                            len(ida_group),
+                        )
+                    )
+                else:
+                    frames.append(
+                        _aggregate_to_loss_rows(
+                            config,
+                            aggregate,
+                            system,
+                            float(im_value),
+                            float(cost_factor),
+                            float(time_factor),
+                            len(ida_group),
+                            output_dir,
+                        )
+                    )
     return frames
 
 
 def _expected_loss_case_index(config: StudyConfig, ida: pd.DataFrame) -> pd.MultiIndex:
     """根据当前 IDA 结果生成损失评估应覆盖的工况索引。"""
 
-    rows: list[tuple[str, float, float]] = []
+    rows: list[tuple[str, float, float, float]] = []
     if ida.empty or "system" not in ida.columns or "IM_g" not in ida.columns:
-        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "IM_g"])
+        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "angle_time_factor", "IM_g"])
     for system in config.systems:
         system_ida = ida.loc[ida["system"] == system]
         if system_ida.empty:
             continue
-        factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
+        cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
+        time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
         im_values = sorted(system_ida["IM_g"].astype(float).round(8).unique())
-        for factor in factors:
-            for im_value in im_values:
-                rows.append((system, round(float(factor), 8), round(float(im_value), 8)))
-    return pd.MultiIndex.from_tuples(rows, names=["system", "angle_cost_factor", "IM_g"])
+        for cost_factor in cost_factors:
+            for time_factor in time_factors:
+                for im_value in im_values:
+                    rows.append(
+                        (
+                            system,
+                            round(float(cost_factor), 8),
+                            round(float(time_factor), 8),
+                            round(float(im_value), 8),
+                        )
+                    )
+    return pd.MultiIndex.from_tuples(rows, names=["system", "angle_cost_factor", "angle_time_factor", "IM_g"])
 
 
 def _required_loss_columns() -> set[str]:
@@ -564,6 +587,7 @@ def _required_loss_columns() -> set[str]:
         "system",
         "IM_g",
         "angle_cost_factor",
+        "angle_time_factor",
         "repair_cost_total_usd",
         "repair_time_days",
         "repair_time_sequential_days",
@@ -578,12 +602,13 @@ def _required_loss_columns() -> set[str]:
 def _loss_case_index_from_frame(loss: pd.DataFrame) -> pd.MultiIndex:
     """从损失结果表中提取标准化的 ``system-factor-IM`` 工况索引。"""
 
-    required_columns = {"system", "angle_cost_factor", "IM_g"}
+    required_columns = {"system", "angle_cost_factor", "angle_time_factor", "IM_g"}
     if loss.empty or not required_columns.issubset(loss.columns):
-        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "IM_g"])
-    normalized = loss.loc[:, ["system", "angle_cost_factor", "IM_g"]].copy()
+        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "angle_time_factor", "IM_g"])
+    normalized = loss.loc[:, ["system", "angle_cost_factor", "angle_time_factor", "IM_g"]].copy()
     normalized["system"] = normalized["system"].astype(str)
     normalized["angle_cost_factor"] = normalized["angle_cost_factor"].astype(float).round(8)
+    normalized["angle_time_factor"] = normalized["angle_time_factor"].astype(float).round(8)
     normalized["IM_g"] = normalized["IM_g"].astype(float).round(8)
     return pd.MultiIndex.from_frame(normalized.drop_duplicates())
 
@@ -613,14 +638,20 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
     observed["system"] = observed["system"].astype(str)
     observed["IM_g"] = observed["IM_g"].astype(float).round(8)
     observed["angle_cost_factor"] = observed["angle_cost_factor"].astype(float).round(8)
-    counts = observed.groupby(["system", "angle_cost_factor", "IM_g"]).size()
+    observed["angle_time_factor"] = observed["angle_time_factor"].astype(float).round(8)
+    counts = observed.groupby(["system", "angle_cost_factor", "angle_time_factor", "IM_g"]).size()
     complete = expected.intersection(counts[counts >= config.loss.samples_per_case].index)
     if len(complete) == 0:
         return pd.DataFrame()
 
     complete_keys = set(complete.to_list())
     keep = [
-        (str(row.system), round(float(row.angle_cost_factor), 8), round(float(row.IM_g), 8))
+        (
+            str(row.system),
+            round(float(row.angle_cost_factor), 8),
+            round(float(row.angle_time_factor), 8),
+            round(float(row.IM_g), 8),
+        )
         in complete_keys
         for row in observed.itertuples(index=False)
     ]
@@ -628,7 +659,7 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
 
 
 def missing_loss_case_index(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> pd.MultiIndex:
-    """返回损失评估中仍缺失的 ``system-angle_cost_factor-IM`` 工况。"""
+    """返回损失评估中仍缺失的 ``system-angle_cost_factor-angle_time_factor-IM`` 工况。"""
 
     expected = _expected_loss_case_index(config, ida)
     reusable = reusable_loss_results(config, ida, loss_path)
@@ -640,7 +671,7 @@ def filter_ida_for_loss_cases(ida: pd.DataFrame, cases: pd.MultiIndex) -> pd.Dat
 
     if ida.empty or len(cases) == 0:
         return ida.iloc[0:0].copy()
-    needed = {(str(system), round(float(im_value), 8)) for system, _, im_value in cases.to_list()}
+    needed = {(str(system), round(float(im_value), 8)) for system, _, _, im_value in cases.to_list()}
     mask = [
         (str(row.system), round(float(row.IM_g), 8)) in needed
         for row in ida.itertuples(index=False)
@@ -659,23 +690,37 @@ def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) ->
     if new.empty:
         return existing.copy().reset_index(drop=True)
     new_keys = {
-        (str(row.system), round(float(row.angle_cost_factor), 8), round(float(row.IM_g), 8))
+        (
+            str(row.system),
+            round(float(row.angle_cost_factor), 8),
+            round(float(row.angle_time_factor), 8),
+            round(float(row.IM_g), 8),
+        )
         for row in new.itertuples(index=False)
     }
     keep = [
-        (str(row.system), round(float(row.angle_cost_factor), 8), round(float(row.IM_g), 8))
+        (
+            str(row.system),
+            round(float(row.angle_cost_factor), 8),
+            round(float(row.angle_time_factor), 8),
+            round(float(row.IM_g), 8),
+        )
         not in new_keys
         for row in existing.itertuples(index=False)
     ]
     merged = pd.concat([existing.loc[keep], new], ignore_index=True)
-    sort_columns = [column for column in ["system", "IM_g", "angle_cost_factor", "record"] if column in merged.columns]
+    sort_columns = [
+        column
+        for column in ["system", "IM_g", "angle_cost_factor", "angle_time_factor", "record"]
+        if column in merged.columns
+    ]
     return merged.sort_values(sort_columns).reset_index(drop=True)
 
 
 def loss_results_are_complete(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> bool:
     """检查已有损失结果是否完整覆盖当前 IDA、体系和费用情景。
 
-    只有当文件存在、列完整、覆盖所有预期 ``system-IM-angle_cost_factor`` 组合，且每个组合
+    只有当文件存在、列完整、覆盖所有预期 ``system-IM-angle_cost_factor-angle_time_factor`` 组合，且每个组合
     的样本数不小于当前配置值时，才认为损失结果可以直接复用。
     """
 

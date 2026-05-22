@@ -156,8 +156,8 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
     """运行或复用构件级损失评估结果。
 
     默认情况下，如果 ``results/loss_results.csv`` 已完整覆盖当前 IDA 强度点、结构体系
-    和角钢费用情景，则直接读取已有结果；如果只缺少新增 Sa 点，则只补算缺失的
-    ``system-IM-angle_cost_factor`` 工况。
+    和角钢费用/工期情景，则直接读取已有结果；如果只缺少新增 Sa 点，则只补算缺失的
+    ``system-IM-angle_cost_factor-angle_time_factor`` 工况。
     """
 
     root = project_root()

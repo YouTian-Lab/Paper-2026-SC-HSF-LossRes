@@ -23,6 +23,7 @@
     "collapse_drift_ratio": 0.10,
     "irreparable_residual_drift_ratio": 0.01,
     "angle_cost_factor_scenarios": [0.5, 1.0, 2.0],
+    "angle_time_factor_scenarios": [1.0],
     "rng_seed": 20260512,
     "samples_per_case": 500
   },

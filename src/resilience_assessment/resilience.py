@@ -30,21 +30,22 @@ def resilience_index(recovery_time_days: float, loss_ratio: float, horizon_days:
 
 
 def summarize_resilience(config: StudyConfig, loss: pd.DataFrame) -> pd.DataFrame:
-    """按结构体系、强度和角钢费用系数汇总恢复指标。"""
+    """按结构体系、强度和角钢费用/工期系数汇总恢复指标。"""
 
     if loss.empty:
         return pd.DataFrame()
-    group_cols = ["system", "IM_g", "angle_cost_factor"]
+    group_cols = ["system", "IM_g", "angle_cost_factor", "angle_time_factor"]
     rows = []
     for keys, group in loss.groupby(group_cols, dropna=False):
-        system, im, factor = keys
+        system, im, cost_factor, time_factor = keys
         recovery = float(group["recovery_time_days"].mean())
         loss_ratio = float(group["loss_ratio"].mean())
         rows.append(
             {
                 "system": system,
                 "IM_g": im,
-                "angle_cost_factor": factor,
+                "angle_cost_factor": cost_factor,
+                "angle_time_factor": time_factor,
                 "mean_repair_cost_usd": float(group["repair_cost_total_usd"].mean()),
                 "mean_repair_time_days": float(group["repair_time_days"].mean()),
                 "mean_recovery_time_days": recovery,

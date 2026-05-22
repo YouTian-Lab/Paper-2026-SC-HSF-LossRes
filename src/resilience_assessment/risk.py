@@ -32,7 +32,7 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
         empty = pd.DataFrame()
         return empty, empty, empty
 
-    base = loss.groupby(["system", "angle_cost_factor", "IM_g"], as_index=False).agg(
+    base = loss.groupby(["system", "angle_cost_factor", "angle_time_factor", "IM_g"], as_index=False).agg(
         repair_cost_total_usd=("repair_cost_total_usd", "mean"),
         repair_time_days=("repair_time_days", "mean"),
         recovery_time_days=("recovery_time_days", "mean"),
@@ -45,14 +45,15 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
     summary_rows = []
     cost_exc_rows = []
     time_exc_rows = []
-    for (system, factor), group in base.groupby(["system", "angle_cost_factor"]):
+    for (system, cost_factor, time_factor), group in base.groupby(["system", "angle_cost_factor", "angle_time_factor"]):
         cost = _interpolate_metric(group, sa, "repair_cost_total_usd")
         time = _interpolate_metric(group, sa, "repair_time_days")
         recovery = _interpolate_metric(group, sa, "recovery_time_days")
         summary_rows.append(
             {
                 "system": system,
-                "angle_cost_factor": factor,
+                "angle_cost_factor": cost_factor,
+                "angle_time_factor": time_factor,
                 "mean_annual_loss_usd": float(np.sum(cost * d_lambda)),
                 "mean_annual_repair_time_days": float(np.sum(time * d_lambda)),
                 "mean_annual_recovery_time_days": float(np.sum(recovery * d_lambda)),
@@ -65,7 +66,8 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
             cost_exc_rows.append(
                 {
                     "system": system,
-                    "angle_cost_factor": factor,
+                    "angle_cost_factor": cost_factor,
+                    "angle_time_factor": time_factor,
                     "repair_cost_threshold_usd": threshold,
                     "annual_frequency": mafe,
                 }
@@ -76,7 +78,8 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
             time_exc_rows.append(
                 {
                     "system": system,
-                    "angle_cost_factor": factor,
+                    "angle_cost_factor": cost_factor,
+                    "angle_time_factor": time_factor,
                     "repair_time_threshold_days": threshold,
                     "annual_frequency": mafe,
                 }

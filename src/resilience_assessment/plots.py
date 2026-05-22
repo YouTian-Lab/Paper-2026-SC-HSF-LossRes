@@ -418,6 +418,8 @@ def _fit_irreparable_fragility(loss: pd.DataFrame, out: Path) -> pd.DataFrame:
     """由损失样本中不可修复概率拟合对数正态 CDF 参数表。"""
 
     base = loss[loss["angle_cost_factor"] == 1.0]
+    if "angle_time_factor" in base.columns:
+        base = base[base["angle_time_factor"] == 1.0]
     rows = []
     for system, group in base.groupby("system"):
         grouped = group.groupby("IM_g").agg(
@@ -590,6 +592,8 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
     if not loss.empty:
         fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
         base = loss[loss["angle_cost_factor"] == 1.0]
+        if "angle_time_factor" in base.columns:
+            base = base[base["angle_time_factor"] == 1.0]
         im_values = sorted(base["IM_g"].astype(float).unique())
         systems = [system for system in ("mrf", "angle_mrf") if system in set(base["system"])]
         x = np.arange(len(im_values), dtype=float)
@@ -636,6 +640,8 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
     if not resilience.empty:
         fig, ax = _subplots()
         base = resilience[resilience["angle_cost_factor"] == 1.0]
+        if "angle_time_factor" in base.columns:
+            base = base[base["angle_time_factor"] == 1.0]
         for system, group in base.groupby("system"):
             ax.plot(
                 group["IM_g"],
@@ -659,6 +665,8 @@ def plot_risk(out: Path) -> None:
     if risk_path.exists():
         risk = pd.read_csv(risk_path)
         base = risk[risk["angle_cost_factor"] == 1.0]
+        if "angle_time_factor" in base.columns:
+            base = base[base["angle_time_factor"] == 1.0]
         if not base.empty:
             _style()
             fig, ax = _subplots()
@@ -669,6 +677,8 @@ def plot_risk(out: Path) -> None:
     if exc_path.exists():
         exc = pd.read_csv(exc_path)
         base = exc[exc["angle_cost_factor"] == 1.0]
+        if "angle_time_factor" in base.columns:
+            base = base[base["angle_time_factor"] == 1.0]
         if not base.empty:
             _style()
             fig, ax = _subplots()

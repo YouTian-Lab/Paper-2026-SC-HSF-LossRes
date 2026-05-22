@@ -30,6 +30,7 @@ class LossConfig:
     collapse_drift_ratio: float
     irreparable_residual_drift_ratio: float
     angle_cost_factor_scenarios: list[float]
+    angle_time_factor_scenarios: list[float]
     rng_seed: int
     samples_per_case: int
 
@@ -115,6 +116,15 @@ def load_config(path: Path) -> StudyConfig:
 
     with path.open("r", encoding="utf-8") as file:
         raw = json.load(file)
+    loss_raw = raw["loss"]
+    loss_config = LossConfig(
+        collapse_drift_ratio=float(loss_raw["collapse_drift_ratio"]),
+        irreparable_residual_drift_ratio=float(loss_raw["irreparable_residual_drift_ratio"]),
+        angle_cost_factor_scenarios=[float(v) for v in loss_raw.get("angle_cost_factor_scenarios", [1.0])],
+        angle_time_factor_scenarios=[float(v) for v in loss_raw.get("angle_time_factor_scenarios", [1.0])],
+        rng_seed=int(loss_raw.get("rng_seed", 20260512)),
+        samples_per_case=int(loss_raw.get("samples_per_case", 500)),
+    )
     return StudyConfig(
         num_stories=int(raw["num_stories"]),
         story_heights_mm=[float(v) for v in raw["story_heights_mm"]],
@@ -127,7 +137,7 @@ def load_config(path: Path) -> StudyConfig:
         ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
         building=BuildingConfig(**raw["building"]),
-        loss=LossConfig(**raw["loss"]),
+        loss=loss_config,
         pushover=PushoverConfig(
             target_roof_drift_ratio=float(raw.get("pushover", {}).get("target_roof_drift_ratio", 0.02)),
             step_roof_drift_ratio=float(raw.get("pushover", {}).get("step_roof_drift_ratio", 0.0002)),

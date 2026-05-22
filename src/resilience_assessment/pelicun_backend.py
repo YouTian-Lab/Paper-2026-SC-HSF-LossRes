@@ -165,6 +165,7 @@ def _run_pelicun_group(
     system: str,
     im_value: float,
     angle_cost_factor: float,
+    angle_time_factor: float,
     sample_size: int,
     output_dir: Path,
 ) -> pd.DataFrame:
@@ -179,7 +180,7 @@ def _run_pelicun_group(
     custom_fragility_path = None
     custom_consequence_path = None
     if system == "angle_mrf":
-        model = custom_angle_model(angle_cost_factor)
+        model = custom_angle_model(angle_cost_factor, angle_time_factor)
         custom_fragility_path = output_dir / "fragility_replaceable_angle.csv"
         custom_consequence_path = output_dir / "consequence_replaceable_angle.csv"
         _write_custom_fragility(custom_fragility_path, model)
@@ -251,6 +252,7 @@ def _run_pelicun_group(
                 "record": f"pelicun_sample_{sample_index:04d}",
                 "IM_g": im_value,
                 "angle_cost_factor": angle_cost_factor,
+                "angle_time_factor": angle_time_factor,
                 "collapse": False,
                 "irreparable": False,
                 "repair_cost_total_usd": cost,
@@ -271,6 +273,7 @@ def _replacement_samples(
     system: str,
     im_value: float,
     angle_cost_factor: float,
+    angle_time_factor: float,
     sample_size: int,
 ) -> pd.DataFrame:
     """按倒塌或不可修复比例生成替换损失样本。"""
@@ -288,6 +291,7 @@ def _replacement_samples(
                 "record": f"replacement_sample_{sample_index:04d}",
                 "IM_g": im_value,
                 "angle_cost_factor": angle_cost_factor,
+                "angle_time_factor": angle_time_factor,
                 "collapse": collapse,
                 "irreparable": irreparable,
                 "repair_cost_total_usd": config.building.replacement_cost_usd,
@@ -312,7 +316,8 @@ def run_pelicun_loss(config: StudyConfig, ida_results: pd.DataFrame) -> pd.DataF
 
     group_columns = ["system", "IM_g"]
     for (system, im_value), group in ida_results.groupby(group_columns, dropna=False):
-        factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
+        cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
+        time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
         replacement_mask = group.apply(lambda row: any(_is_replacement_case(config, row)), axis=1)
         replacement_rows = group.loc[replacement_mask].reset_index(drop=True)
         pelicun_rows = group.loc[~replacement_mask].reset_index(drop=True)
@@ -321,35 +326,42 @@ def run_pelicun_loss(config: StudyConfig, ida_results: pd.DataFrame) -> pd.DataF
             replacement_count = max(1, replacement_count)
         pelicun_count = max(0, sample_size - replacement_count)
 
-        for factor in factors:
-            frames = []
-            if pelicun_count > 0 and not pelicun_rows.empty:
-                safe_im = f"{float(im_value):.3f}".replace(".", "p")
-                safe_factor = f"{float(factor):.2f}".replace(".", "p")
-                frames.append(
-                    _run_pelicun_group(
-                        config,
-                        pelicun_rows,
-                        str(system),
-                        float(im_value),
-                        float(factor),
-                        pelicun_count,
-                        output_root / str(system) / f"IM_{safe_im}g" / f"factor_{safe_factor}",
+        for cost_factor in cost_factors:
+            for time_factor in time_factors:
+                frames = []
+                if pelicun_count > 0 and not pelicun_rows.empty:
+                    safe_im = f"{float(im_value):.3f}".replace(".", "p")
+                    safe_cost_factor = f"{float(cost_factor):.2f}".replace(".", "p")
+                    safe_time_factor = f"{float(time_factor):.2f}".replace(".", "p")
+                    frames.append(
+                        _run_pelicun_group(
+                            config,
+                            pelicun_rows,
+                            str(system),
+                            float(im_value),
+                            float(cost_factor),
+                            float(time_factor),
+                            pelicun_count,
+                            output_root
+                            / str(system)
+                            / f"IM_{safe_im}g"
+                            / f"cost_{safe_cost_factor}_time_{safe_time_factor}",
+                        )
                     )
-                )
-            if replacement_count > 0:
-                frames.append(
-                    _replacement_samples(
-                        config,
-                        replacement_rows,
-                        str(system),
-                        float(im_value),
-                        float(factor),
-                        replacement_count,
+                if replacement_count > 0:
+                    frames.append(
+                        _replacement_samples(
+                            config,
+                            replacement_rows,
+                            str(system),
+                            float(im_value),
+                            float(cost_factor),
+                            float(time_factor),
+                            replacement_count,
+                        )
                     )
-                )
-            if frames:
-                loss_frames.append(pd.concat(frames, ignore_index=True))
+                if frames:
+                    loss_frames.append(pd.concat(frames, ignore_index=True))
 
     if not loss_frames:
         return pd.DataFrame()
