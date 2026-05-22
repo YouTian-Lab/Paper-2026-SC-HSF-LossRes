@@ -16,6 +16,7 @@ dependencies = [
   "MDOFModel==0.6.1",
   "normqtypact==0.2.0",
   "pelicun>=3.3",
+  "tqdm",
 ]
 
 [tool.setuptools.packages.find]

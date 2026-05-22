@@ -31,9 +31,16 @@ from .runner import run_time_history_set
 from .utils import ensure_project_dirs, project_root
 
 
+def _stage(message: str) -> None:
+    """输出简洁的流程状态信息，便于长流程运行时定位当前阶段。"""
+
+    print(f"[workflow] {message}", flush=True)
+
+
 def load_default_config() -> StudyConfig:
     """读取默认研究配置，并创建项目运行所需目录。"""
 
+    _stage("读取默认配置并准备项目目录")
     root = project_root()
     ensure_project_dirs(root)
     return load_config(root / "data" / "default_config.json")
@@ -42,7 +49,10 @@ def load_default_config() -> StudyConfig:
 def check_models(config: StudyConfig) -> pd.DataFrame:
     """运行重力分析和模态分析，写出模型周期校核结果。"""
 
-    return run_period_check(config, project_root() / "results" / "model_periods.csv")
+    _stage("模型校核：重力分析与模态分析")
+    result = run_period_check(config, project_root() / "results" / "model_periods.csv")
+    _stage("模型校核完成")
+    return result
 
 
 def run_design_level_response(config: StudyConfig) -> pd.DataFrame:
@@ -53,8 +63,10 @@ def run_design_level_response(config: StudyConfig) -> pd.DataFrame:
 
     rows = []
     root = project_root()
+    _stage("可选三水准响应分析开始")
     for system in config.systems:
         for level in config.levels:
+            _stage(f"三水准响应：{system} / {level}")
             records = select_seed_records(config, system, level=level)
             rows.extend(
                 run_time_history_set(
@@ -68,6 +80,7 @@ def run_design_level_response(config: StudyConfig) -> pd.DataFrame:
             )
     response = pd.DataFrame(rows)
     response.to_csv(root / "results" / "response_edp.csv", index=False)
+    _stage("可选三水准响应分析完成")
     return response
 
 
@@ -99,15 +112,19 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
     ida_path = root / "results" / "ida_results.csv"
     periods_path = root / "results" / "model_periods.csv"
     if not periods_path.exists():
+        _stage("IDA 前未找到周期结果，先运行模型校核")
         check_models(config)
 
     if not force_recompute and ida_results_are_complete(config, ida_path):
+        _stage("IDA：已有结果完整，直接复用")
         return pd.read_csv(ida_path)
 
     if force_recompute and ida_path.exists():
+        _stage("IDA：强制重算，删除旧结果")
         ida_path.unlink()
 
     period_ref = _angle_frame_period(periods_path)
+    _stage(f"IDA：开始计算，参考周期 T1 = {period_ref:.3f} s")
     ida = run_ida(
         config=config,
         period_ref_s=period_ref,
@@ -116,19 +133,25 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
         checkpoint_path=ida_path,
     )
     ida.to_csv(ida_path, index=False)
+    _stage(f"IDA：完成并写出 {len(ida)} 行结果")
     return ida
 
 
 def run_pushover_stage(config: StudyConfig) -> pd.DataFrame:
     """运行一圈静力推覆滞回分析。"""
 
-    return run_cyclic_pushover_stage(config)
+    _stage("静力推覆：一圈滞回分析开始")
+    result = run_cyclic_pushover_stage(config)
+    _stage("静力推覆：完成")
+    return result
 
 
 def plot_model_stage(config: StudyConfig) -> None:
     """绘制结构模型图和模态振型图。"""
 
+    _stage("模型图与模态图：开始绘制")
     run_model_plot_stage(config)
+    _stage("模型图与模态图：完成")
 
 
 def run_hazard_stage(config: StudyConfig) -> pd.DataFrame:
@@ -137,10 +160,13 @@ def run_hazard_stage(config: StudyConfig) -> pd.DataFrame:
     root = project_root()
     periods_path = root / "results" / "model_periods.csv"
     if not periods_path.exists():
+        _stage("危险性分析前未找到周期结果，先运行模型校核")
         check_models(config)
     period_ref = _angle_frame_period(periods_path)
+    _stage(f"危险性分析：拟合曲线，参考周期 T1 = {period_ref:.3f} s")
     hazard = build_hazard_curve(config, period_ref_s=period_ref)
     write_hazard_outputs(hazard, root / "results")
+    _stage("危险性分析：完成")
     return hazard.curve
 
 
@@ -164,25 +190,31 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
     loss_path = root / "results" / "loss_results.csv"
     ida = _load_ida_results()
     if not force_recompute and loss_results_are_complete(config, ida, loss_path):
+        _stage("损失评估：已有结果完整，直接复用")
         return pd.read_csv(loss_path)
     if force_recompute and loss_path.exists():
+        _stage("损失评估：强制重算，删除旧结果")
         loss_path.unlink()
 
     if force_recompute:
         reusable_loss = pd.DataFrame()
         ida_to_run = ida
+        _stage("损失评估：全量计算")
     else:
         reusable_loss = reusable_loss_results(config, ida, loss_path)
         missing_cases = missing_loss_case_index(config, ida, loss_path)
         ida_to_run = filter_ida_for_loss_cases(ida, missing_cases)
+        _stage(f"损失评估：复用 {len(reusable_loss)} 行，补算 {len(missing_cases)} 个工况")
 
     if ida_to_run.empty:
         loss = reusable_loss
+        _stage("损失评估：没有缺失工况，跳过计算")
     else:
         # 只把缺失 IM 子集送入 pelicun；倒塌易损性拟合仍使用完整 IDA 表。
         new_loss = run_loss_assessment(config, ida_to_run, collapse_edp=ida)
         loss = merge_incremental_loss_results(reusable_loss, new_loss)
     loss.to_csv(loss_path, index=False)
+    _stage(f"损失评估：完成并写出 {len(loss)} 行结果")
     return loss
 
 
@@ -193,9 +225,11 @@ def run_resilience_stage(config: StudyConfig) -> pd.DataFrame:
     loss_path = root / "results" / "loss_results.csv"
     if not loss_path.exists():
         raise FileNotFoundError("请先完成损失评估，再进行韧性评估。")
+    _stage("韧性评估：开始")
     loss = pd.read_csv(loss_path)
     resilience = run_resilience_assessment(config, loss)
     resilience.to_csv(root / "results" / "resilience_results.csv", index=False)
+    _stage("韧性评估：完成")
     return resilience
 
 
@@ -208,8 +242,12 @@ def run_risk_stage(config: StudyConfig) -> tuple[pd.DataFrame, pd.DataFrame, pd.
     if not loss_path.exists():
         raise FileNotFoundError("请先完成损失评估，再进行年化风险计算。")
     if not hazard_path.exists():
+        _stage("年化风险：未找到危险性曲线，跳过")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-    return build_risk_outputs(pd.read_csv(loss_path), pd.read_csv(hazard_path), root / "results")
+    _stage("年化风险：开始")
+    result = build_risk_outputs(pd.read_csv(loss_path), pd.read_csv(hazard_path), root / "results")
+    _stage("年化风险：完成")
+    return result
 
 
 def run_loss_resilience_and_risk(
@@ -227,13 +265,17 @@ def run_loss_resilience_and_risk(
 def make_figures(config: StudyConfig) -> None:
     """根据已有结果生成英文标注的论文图件。"""
 
+    _stage("图件生成：开始")
     create_all_figures(config)
+    _stage("图件生成：完成")
 
 
 def make_design_level_figures(config: StudyConfig) -> None:
     """根据可选三水准时程结果生成响应包络图。"""
 
+    _stage("可选三水准图件：开始")
     create_design_level_figures(config)
+    _stage("可选三水准图件：完成")
 
 
 def run_smoke_check(config: StudyConfig) -> pd.DataFrame:
@@ -244,6 +286,7 @@ def run_smoke_check(config: StudyConfig) -> pd.DataFrame:
     """
 
     root = project_root()
+    _stage("快速 smoke check：开始")
     check_models(config)
     rows = []
     for system in config.systems:
@@ -260,12 +303,14 @@ def run_smoke_check(config: StudyConfig) -> pd.DataFrame:
         )
     smoke = pd.DataFrame(rows)
     smoke.to_csv(root / "results" / "smoke_edp.csv", index=False)
+    _stage("快速 smoke check：完成")
     return smoke
 
 
 def run_complete_study(force_recompute_ida: bool = False, force_recompute_loss: bool = False) -> None:
     """按论文研究顺序运行完整分析流程。"""
 
+    _stage("完整研究流程开始")
     config = load_default_config()
     check_models(config)
     plot_model_stage(config)
@@ -276,3 +321,4 @@ def run_complete_study(force_recompute_ida: bool = False, force_recompute_loss: 
     run_resilience_stage(config)
     run_risk_stage(config)
     make_figures(config)
+    _stage("完整研究流程完成")

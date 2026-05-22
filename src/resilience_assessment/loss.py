@@ -11,6 +11,7 @@ import pandas as pd
 
 from MDOFModel.analysis import Collapse
 from MDOFModel.loss.PelicunLossAssessment import PelicunLossAssessment
+from tqdm.auto import tqdm
 
 from .components import (
     angle_rotation_edp_types,
@@ -501,6 +502,7 @@ def _run_system_loss(
     struct_cmp = _structural_cmp_for_mdof(config, system)
     frames: list[pd.DataFrame] = []
 
+    case_rows: list[tuple[float, float, float]] = []
     for im_value in sorted(ida.loc[ida["system"] == system, "IM_g"].astype(float).unique()):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
         if ida_group.empty:
@@ -509,60 +511,69 @@ def _run_system_loss(
         time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
         for cost_factor in cost_factors:
             for time_factor in time_factors:
-                safe_im = f"{float(im_value):.3f}".replace(".", "p")
-                safe_cost_factor = f"{float(cost_factor):.2f}".replace(".", "p")
-                safe_time_factor = f"{float(time_factor):.2f}".replace(".", "p")
-                output_dir = output_root / f"IM_{safe_im}g"
-                custom_components = None
-                if system == "angle_mrf":
-                    output_dir = output_root / f"IM_{safe_im}g_cost_{safe_cost_factor}_time_{safe_time_factor}"
-                    custom_components = custom_angle_components_for_mdof(
-                        config,
-                        float(cost_factor),
-                        float(time_factor),
-                    )
+                case_rows.append((float(im_value), float(cost_factor), float(time_factor)))
 
-                try:
-                    results = assessment.LossAssessment(
-                        IdaCsv=filtered_csv,
-                        ImLevel=float(im_value),
-                        StructuralCmp=struct_cmp,
-                        CustomComponents=custom_components,
-                        ReplacementCost=config.building.replacement_cost_usd,
-                        ReplacementTime=config.building.replacement_time_days,
-                        CollapseMedian=collapse_median,
-                        CollapseLogStd=collapse_logstd,
-                        OutputDir=str(output_dir),
-                    )
-                    aggregate = results["AggLoss"]
-                except Exception:
-                    aggregate = pd.DataFrame()
+    for im_value, cost_factor, time_factor in tqdm(
+        case_rows,
+        desc=f"Loss {system}",
+        unit="case",
+        dynamic_ncols=True,
+    ):
+        ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
+        safe_im = f"{float(im_value):.3f}".replace(".", "p")
+        safe_cost_factor = f"{float(cost_factor):.2f}".replace(".", "p")
+        safe_time_factor = f"{float(time_factor):.2f}".replace(".", "p")
+        output_dir = output_root / f"IM_{safe_im}g"
+        custom_components = None
+        if system == "angle_mrf":
+            output_dir = output_root / f"IM_{safe_im}g_cost_{safe_cost_factor}_time_{safe_time_factor}"
+            custom_components = custom_angle_components_for_mdof(
+                config,
+                float(cost_factor),
+                float(time_factor),
+            )
 
-                if aggregate.empty:
-                    frames.append(
-                        _replacement_loss_rows(
-                            config,
-                            system,
-                            float(im_value),
-                            float(cost_factor),
-                            float(time_factor),
-                            config.loss.samples_per_case,
-                            len(ida_group),
-                        )
-                    )
-                else:
-                    frames.append(
-                        _aggregate_to_loss_rows(
-                            config,
-                            aggregate,
-                            system,
-                            float(im_value),
-                            float(cost_factor),
-                            float(time_factor),
-                            len(ida_group),
-                            output_dir,
-                        )
-                    )
+        try:
+            results = assessment.LossAssessment(
+                IdaCsv=filtered_csv,
+                ImLevel=float(im_value),
+                StructuralCmp=struct_cmp,
+                CustomComponents=custom_components,
+                ReplacementCost=config.building.replacement_cost_usd,
+                ReplacementTime=config.building.replacement_time_days,
+                CollapseMedian=collapse_median,
+                CollapseLogStd=collapse_logstd,
+                OutputDir=str(output_dir),
+            )
+            aggregate = results["AggLoss"]
+        except Exception:
+            aggregate = pd.DataFrame()
+
+        if aggregate.empty:
+            frames.append(
+                _replacement_loss_rows(
+                    config,
+                    system,
+                    float(im_value),
+                    float(cost_factor),
+                    float(time_factor),
+                    config.loss.samples_per_case,
+                    len(ida_group),
+                )
+            )
+        else:
+            frames.append(
+                _aggregate_to_loss_rows(
+                    config,
+                    aggregate,
+                    system,
+                    float(im_value),
+                    float(cost_factor),
+                    float(time_factor),
+                    len(ida_group),
+                    output_dir,
+                )
+            )
     return frames
 
 
