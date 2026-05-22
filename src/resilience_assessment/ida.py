@@ -14,7 +14,7 @@ from MDOFModel.analysis import IDA as mdof_ida
 from MDOFModel.analysis import ReadRecord as mdof_read_record
 from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
-from .components import ANGLE_ROTATION_EDP_TYPES
+from .components import angle_rotation_edp_types
 from .config import StudyConfig
 from .models import model_angle_mrf, model_mrf, opensees_common
 from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
@@ -22,18 +22,30 @@ from .utils import project_root
 
 
 G_FACTOR = 9800.0
-ANGLE_ROTATION_POSITIONS = tuple(
-    (edp, bay, side)
-    for edp, (bay, side) in zip(
-        ANGLE_ROTATION_EDP_TYPES,
-        ((bay, side) for bay in range(1, 5) for side in (1, 2)),
-    )
-)
-ANGLE_ROTATION_ATTRS = {
-    edp: f"PeakAngleRotationByStory{edp}" for edp in ANGLE_ROTATION_EDP_TYPES
-}
 ANGLE_IDA_SCHEMA = "angle_rotation_pra8_v1"
 BASE_IDA_SCHEMA = "standard_edp_v1"
+
+
+def _angle_rotation_positions(config: StudyConfig) -> tuple[tuple[str, int, int], ...]:
+    """按配置返回角钢节点铰 EDP 与模型梁端位置的对应关系。"""
+
+    edp_types = angle_rotation_edp_types(config)
+    positions = tuple(
+        (bay, side)
+        for bay in range(1, int(config.components.bay_count_per_frame) + 1)
+        for side in (1, 2)
+    )
+    if int(config.custom_angle.hinge_positions_per_frame) != len(positions):
+        raise ValueError("custom_angle.hinge_positions_per_frame 必须等于 components.bay_count_per_frame × 2。")
+    if len(edp_types) != int(config.custom_angle.hinge_positions_per_frame):
+        raise ValueError("custom_angle.edp_types 数量必须等于 custom_angle.hinge_positions_per_frame。")
+    return tuple((edp, bay, side) for edp, (bay, side) in zip(edp_types, positions))
+
+
+def _angle_rotation_attrs(config: StudyConfig) -> dict[str, str]:
+    """返回 MDOFModel wrapper 中自定义角钢转角 EDP 的属性名。"""
+
+    return {edp: f"PeakAngleRotationByStory{edp}" for edp in angle_rotation_edp_types(config)}
 
 
 @dataclass(frozen=True)
@@ -80,7 +92,7 @@ def _angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int,
                 for story in range(1, config.num_stories + 1)
             ),
         )
-        for edp, bay, side in ANGLE_ROTATION_POSITIONS
+        for edp, bay, side in _angle_rotation_positions(config)
     )
 
 
@@ -109,21 +121,23 @@ class AngleRotationPostProcess:
     num_stories: int
     element_tags: tuple[int, ...]
     edp_element_tags: tuple[tuple[str, tuple[int, ...]], ...]
+    edp_types: tuple[str, ...]
+    edp_attrs: dict[str, str]
 
     def __call__(self, model: GeneralModelWrapper, tmp_dir: Path) -> None:
         """读取转角 recorder，并汇总为每个梁端位置的逐层峰值转角。"""
 
         recorder_path = tmp_dir / "angle_rotation.out"
         if not recorder_path.exists() or recorder_path.stat().st_size == 0:
-            for edp in ANGLE_ROTATION_EDP_TYPES:
-                setattr(model, ANGLE_ROTATION_ATTRS[edp], [0.0] * self.num_stories)
+            for edp in self.edp_types:
+                setattr(model, self.edp_attrs[edp], [0.0] * self.num_stories)
             return
 
         try:
             values = np.loadtxt(recorder_path)
         except Exception:
-            for edp in ANGLE_ROTATION_EDP_TYPES:
-                setattr(model, ANGLE_ROTATION_ATTRS[edp], [0.0] * self.num_stories)
+            for edp in self.edp_types:
+                setattr(model, self.edp_attrs[edp], [0.0] * self.num_stories)
             return
 
         values = np.asarray(values, dtype=float)
@@ -135,7 +149,7 @@ class AngleRotationPostProcess:
         tag_index = {tag: index for index, tag in enumerate(self.element_tags)}
         for edp, tags in self.edp_element_tags:
             story_peak_rotations: list[float] = []
-            attr_name = ANGLE_ROTATION_ATTRS[edp]
+            attr_name = self.edp_attrs[edp]
             for tag in tags:
                 index = tag_index.get(tag)
                 if index is None or index >= values.shape[1]:
@@ -160,23 +174,23 @@ def _flatten_angle_hinge_tags(edp_tags: tuple[tuple[str, tuple[int, ...]], ...])
     return tuple(tags)
 
 
-def _max_angle_rotation_from_row(row: pd.Series) -> float:
+def _max_angle_rotation_from_row(row: pd.Series, config: StudyConfig) -> float:
     """返回一行 IDA 结果中 8 个梁端转角 EDP 的最大绝对值。"""
 
     values = [
         _max_array_value(row.get(edp))
-        for edp in ANGLE_ROTATION_EDP_TYPES
+        for edp in angle_rotation_edp_types(config)
         if edp in row.index
     ]
     return max(values) if values else 0.0
 
 
-def _angle_edp_arrays(row: pd.Series) -> dict[str, np.ndarray]:
+def _angle_edp_arrays(row: pd.Series, config: StudyConfig) -> dict[str, np.ndarray]:
     """把一行 IDA 结果中的 ``PRA1`` 至 ``PRA8`` 还原为数组。"""
 
     return {
         edp: _parse_mdof_array(row.get(edp))
-        for edp in ANGLE_ROTATION_EDP_TYPES
+        for edp in angle_rotation_edp_types(config)
         if edp in row.index
     }
 
@@ -191,15 +205,17 @@ def _configure_angle_rotation_edp(wrapper: GeneralModelWrapper, config: StudyCon
 
     edp_tags = _angle_hinge_tags_by_edp(config)
     all_tags = _flatten_angle_hinge_tags(edp_tags)
+    edp_types = angle_rotation_edp_types(config)
+    edp_attrs = _angle_rotation_attrs(config)
     wrapper.extra_recorder_setup = AngleRotationRecorderSetup(all_tags)
-    wrapper.extra_post_process = AngleRotationPostProcess(config.num_stories, all_tags, edp_tags)
+    wrapper.extra_post_process = AngleRotationPostProcess(config.num_stories, all_tags, edp_tags, edp_types, edp_attrs)
 
 
-def _extra_edp_for_system(system: str) -> dict[str, str] | None:
+def _extra_edp_for_system(system: str, config: StudyConfig) -> dict[str, str] | None:
     """返回传给 MDOFModel IDA 的自定义 EDP 配置。"""
 
     if system == "angle_mrf":
-        return {edp: ANGLE_ROTATION_ATTRS[edp] for edp in ANGLE_ROTATION_EDP_TYPES}
+        return _angle_rotation_attrs(config)
     return None
 
 
@@ -331,7 +347,7 @@ def _add_story_columns(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame
         drift = _parse_mdof_array(row.get("MaxDrift"))
         accel = _parse_mdof_array(row.get("MaxAbsAccel")) / G_FACTOR
         res_drift = _parse_mdof_array(row.get("ResDrift"))
-        angle_rotations = _angle_edp_arrays(row)
+        angle_rotations = _angle_edp_arrays(row, config)
         max_res = float(np.max(np.abs(res_drift))) if res_drift.size else 0.0
         for story in range(1, config.num_stories + 1):
             frame.at[idx, f"pid_story_{story}"] = float(abs(drift[story - 1])) if story <= len(drift) else 0.0
@@ -379,7 +395,7 @@ def _failed_mdof_rows(
                 "analysis_error": str(error),
             }
             if system == "angle_mrf":
-                for edp in ANGLE_ROTATION_EDP_TYPES:
+                for edp in angle_rotation_edp_types(config):
                     row[edp] = zero_story.copy()
             rows.append(row)
     return pd.DataFrame(rows)
@@ -439,8 +455,8 @@ def _normalize_mdof_ida(
     frame["max_pfa_g"] = frame["MaxAbsAccel"].map(_max_array_value) / G_FACTOR
     frame["collapse"] = (~frame["success"]) | (frame["max_pid"] >= config.loss.collapse_drift_ratio)
     if system == "angle_mrf":
-        if set(ANGLE_ROTATION_EDP_TYPES).issubset(frame.columns):
-            frame["max_hinge_rotation"] = frame.apply(_max_angle_rotation_from_row, axis=1)
+        if set(angle_rotation_edp_types(config)).issubset(frame.columns):
+            frame["max_hinge_rotation"] = frame.apply(lambda row: _max_angle_rotation_from_row(row, config), axis=1)
             frame["ida_edp_schema"] = ANGLE_IDA_SCHEMA
         else:
             frame["max_hinge_rotation"] = np.nan
@@ -488,7 +504,7 @@ def _run_mdof_ida_group(
             EQRecordfile_list=record_paths,
             DeltaT="AsInRecord",
             NumPool=min(max(1, config.ida_num_pool), len(record_paths)),
-            ExtraEDP=_extra_edp_for_system(system),
+            ExtraEDP=_extra_edp_for_system(system, config),
         )
         return _normalize_mdof_ida(
             raw,
@@ -554,7 +570,7 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
         return True
     if str(row.get("ida_edp_schema", "")) != ANGLE_IDA_SCHEMA:
         return False
-    for edp in ANGLE_ROTATION_EDP_TYPES:
+    for edp in angle_rotation_edp_types(config):
         if edp not in row.index:
             return False
         rotation = _parse_mdof_array(row.get(edp))

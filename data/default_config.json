@@ -19,6 +19,27 @@
     "replacement_cost_usd": 5000000.0,
     "replacement_time_days": 2000.0
   },
+  "components": {
+    "directions": ["1", "2"],
+    "frame_count_per_direction": 5.0,
+    "bay_count_per_frame": 4.0,
+    "column_count_per_direction": 5.0,
+    "mrf_one_side_connections_per_frame": 2.0,
+    "mrf_two_side_connections_per_frame": 3.0
+  },
+  "custom_angle": {
+    "component_id": "CUSTOM.REPLACEABLE_ANGLE",
+    "hinge_positions_per_frame": 8.0,
+    "edp_types": ["PRA1", "PRA2", "PRA3", "PRA4", "PRA5", "PRA6", "PRA7", "PRA8"],
+    "demand_type": "Peak Link Rotation Angle",
+    "demand_unit": "rad",
+    "limit_states": [0.006, 0.015, 0.035],
+    "beta": 0.40,
+    "base_cost_usd": [250.0, 1000.0, 1800.0],
+    "base_time_days": [0.15, 0.50, 1.00],
+    "cost_beta": 0.30,
+    "time_beta": 0.40
+  },
   "loss": {
     "collapse_drift_ratio": 0.10,
     "irreparable_residual_drift_ratio": 0.01,

@@ -60,7 +60,7 @@ conda activate .\.venv
 
 ## 构件数据原则
 
-标准 FEMA P-58 构件只在 `components.py` 中定义 ID、数量、楼层位置和方向；易损性、修复费用和修复工期由当前 `.venv` 中的 pelicun/FEMA P-58 数据库提供。只有 `CUSTOM.REPLACEABLE_ANGLE` 这类数据库不存在的新构件在项目中保存自定义参数，并用于角钢费用/工期敏感性。
+标准 FEMA P-58 构件的数量、楼层位置和方向由 `data/default_config.json` 中的 `components` 参数控制；易损性、修复费用和修复工期由当前 `.venv` 中的 pelicun/FEMA P-58 数据库提供。只有 `CUSTOM.REPLACEABLE_ANGLE` 这类数据库不存在的新构件在 `custom_angle` 配置块中保存自定义参数，并用于角钢费用/工期敏感性。
 
 MDOFModel 的非结构构件自动生成依赖 NormQtyPact 和 Windows Excel 自动化。如果当前后台会话无法启动 Excel，程序会保留结构构件和自定义角钢损失流程继续运行，并在终端给出警告。
 

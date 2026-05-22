@@ -83,8 +83,8 @@ def _write_custom_consequence(path: Path, model: CustomAngleModel) -> None:
     columns = _flatten_columns(assessment.get_default_data("FEMA P-58", "consequence_repair"))
     rows = []
     for decision_variable, unit, values, beta in (
-        ("Cost", "USD_2011", model.base_cost_usd, 0.30),
-        ("Time", "worker_day", model.base_time_days, 0.40),
+        ("Cost", "USD_2011", model.base_cost_usd, model.cost_beta),
+        ("Time", "worker_day", model.base_time_days, model.time_beta),
     ):
         row: dict[str, object] = {column: "" for column in columns}
         row.update(
@@ -180,7 +180,7 @@ def _run_pelicun_group(
     custom_fragility_path = None
     custom_consequence_path = None
     if system == "angle_mrf":
-        model = custom_angle_model(angle_cost_factor, angle_time_factor)
+        model = custom_angle_model(config, angle_cost_factor, angle_time_factor)
         custom_fragility_path = output_dir / "fragility_replaceable_angle.csv"
         custom_consequence_path = output_dir / "consequence_replaceable_angle.csv"
         _write_custom_fragility(custom_fragility_path, model)

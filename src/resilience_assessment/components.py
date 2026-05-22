@@ -1,10 +1,10 @@
 """结构构件清单与自定义角钢构件参数。
 
-标准 FEMA P-58 结构构件只在这里定义构件 ID、数量和布置位置；它们的
+标准 FEMA P-58 结构构件在这里按配置转换为构件 ID、数量和布置位置；它们的
 易损性、修复费用和修复工期全部由 pelicun 自带数据库提供。非结构构件由
 MDOFModel 的 ``PelicunLossAssessment.LossAssessment`` 通过 NormQtyPact 自动生成，
 不在本模块中重复定义。只有 ``CUSTOM.REPLACEABLE_ANGLE`` 这类数据库中不存在的新构件，
-才在本项目中提供易损性和后果参数。
+才由 ``data/default_config.json`` 提供易损性和后果参数。
 """
 
 from __future__ import annotations
@@ -17,13 +17,30 @@ from pelicun.assessment import DLCalculationAssessment
 
 from .config import StudyConfig
 
-FRAME_COUNT_PER_DIRECTION = 5.0
-BAY_COUNT_PER_FRAME = 4.0
-COLUMN_COUNT_PER_DIRECTION = 5.0
-DIRECTIONS = ("1", "2")
-CUSTOM_ANGLE_COMPONENT_ID = "CUSTOM.REPLACEABLE_ANGLE"
-ANGLE_ROTATION_EDP_TYPES = tuple(f"PRA{index}" for index in range(1, 9))
-CUSTOM_ANGLE_COMPONENT_IDS = tuple(f"{CUSTOM_ANGLE_COMPONENT_ID}.{edp}" for edp in ANGLE_ROTATION_EDP_TYPES)
+
+def component_directions(config: StudyConfig) -> tuple[str, ...]:
+    """返回构件数量清单中使用的需求方向编号。"""
+
+    return tuple(str(direction) for direction in config.components.directions)
+
+
+def custom_angle_component_id(config: StudyConfig) -> str:
+    """返回自定义角钢节点铰构件的基础 ID。"""
+
+    return config.custom_angle.component_id
+
+
+def angle_rotation_edp_types(config: StudyConfig) -> tuple[str, ...]:
+    """返回角钢节点铰对应的自定义转角 EDP 名称。"""
+
+    return tuple(str(edp_type) for edp_type in config.custom_angle.edp_types)
+
+
+def custom_angle_component_ids(config: StudyConfig) -> tuple[str, ...]:
+    """返回 pelicun 内部使用的位置化角钢节点铰构件 ID。"""
+
+    component_id = custom_angle_component_id(config)
+    return tuple(f"{component_id}.{edp_type}" for edp_type in angle_rotation_edp_types(config))
 
 
 @dataclass(frozen=True)
@@ -45,14 +62,16 @@ class PelicunComponent:
 class CustomAngleModel:
     """自定义梁端角钢节点铰构件的易损性和修复后果参数。"""
 
-    component_id: str = CUSTOM_ANGLE_COMPONENT_ID
-    edp_type: str = ANGLE_ROTATION_EDP_TYPES[0]
-    demand_type: str = "Peak Link Rotation Angle"
-    demand_unit: str = "rad"
-    limit_states: tuple[float, ...] = (0.006, 0.015, 0.035)
-    beta: float = 0.40
-    base_cost_usd: tuple[float, ...] = (250.0, 1000.0, 1800.0)
-    base_time_days: tuple[float, ...] = (0.15, 0.50, 1.00)
+    component_id: str
+    edp_type: str
+    demand_type: str
+    demand_unit: str
+    limit_states: tuple[float, ...]
+    beta: float
+    base_cost_usd: tuple[float, ...]
+    base_time_days: tuple[float, ...]
+    cost_beta: float
+    time_beta: float
 
 
 def _story_range(config: StudyConfig) -> str:
@@ -80,12 +99,16 @@ def standard_components(config: StudyConfig) -> list[PelicunComponent]:
     """
 
     stories = _story_range(config)
-    one_side_connections = 2.0 * FRAME_COUNT_PER_DIRECTION
-    two_side_connections = 3.0 * FRAME_COUNT_PER_DIRECTION
-    column_bases_per_direction = (FRAME_COUNT_PER_DIRECTION * COLUMN_COUNT_PER_DIRECTION) / len(DIRECTIONS)
+    directions = component_directions(config)
+    frame_count = config.components.frame_count_per_direction
+    one_side_connections = config.components.mrf_one_side_connections_per_frame * frame_count
+    two_side_connections = config.components.mrf_two_side_connections_per_frame * frame_count
+    column_bases_per_direction = (
+        frame_count * config.components.column_count_per_direction
+    ) / len(directions)
 
     components: list[PelicunComponent] = []
-    for direction in DIRECTIONS:
+    for direction in directions:
         components.extend(
             [
                 PelicunComponent(
@@ -121,10 +144,13 @@ def standard_components(config: StudyConfig) -> list[PelicunComponent]:
     return components
 
 
-def column_base_components() -> list[PelicunComponent]:
-    """返回双向分摊后的整栋柱脚构件数量。"""
+def column_base_components(config: StudyConfig) -> list[PelicunComponent]:
+    """返回按配置双向分摊后的整栋柱脚构件数量。"""
 
-    column_bases_per_direction = (FRAME_COUNT_PER_DIRECTION * COLUMN_COUNT_PER_DIRECTION) / len(DIRECTIONS)
+    directions = component_directions(config)
+    column_bases_per_direction = (
+        config.components.frame_count_per_direction * config.components.column_count_per_direction
+    ) / len(directions)
     return [
         PelicunComponent(
             "B.10.31.011b",
@@ -136,47 +162,8 @@ def column_base_components() -> list[PelicunComponent]:
             column_bases_per_direction,
             "Physical column bases are split equally across two directional demand entries.",
         )
-        for direction in DIRECTIONS
+        for direction in directions
     ]
-
-
-def angle_mrf_conventional_connection_components(config: StudyConfig) -> list[PelicunComponent]:
-    """返回二跨角钢方案中仍保留的常规梁柱节点数量。
-
-    当前主流程按原始 ``Model_AngleMRF.tcl`` 采用 4 跨全角钢梁端布置，因此
-    ``component_inventory`` 不再调用本函数，避免角钢节点铰和普通刚接节点重复计损失。
-    """
-
-    stories = _story_range(config)
-    one_side_connections = 2.0 * FRAME_COUNT_PER_DIRECTION
-    two_side_connections = 1.0 * FRAME_COUNT_PER_DIRECTION
-    components: list[PelicunComponent] = []
-    for direction in DIRECTIONS:
-        components.extend(
-            [
-                PelicunComponent(
-                    "B.10.35.021",
-                    "Retained post-Northridge welded steel moment connection, beam one side",
-                    "structural",
-                    "ea",
-                    stories,
-                    direction,
-                    one_side_connections,
-                    "Angle-MRF retains two one-sided conventional beam-column joints per frame and floor.",
-                ),
-                PelicunComponent(
-                    "B.10.35.031",
-                    "Retained post-Northridge welded steel moment connection, beams both sides",
-                    "structural",
-                    "ea",
-                    stories,
-                    direction,
-                    two_side_connections,
-                    "Angle-MRF retains one two-sided conventional beam-column joint per frame and floor.",
-                ),
-            ]
-        )
-    return components
 
 
 def angle_components(config: StudyConfig) -> list[PelicunComponent]:
@@ -188,8 +175,11 @@ def angle_components(config: StudyConfig) -> list[PelicunComponent]:
     """
 
     components: list[PelicunComponent] = []
-    for direction in DIRECTIONS:
-        for component_id, edp_type in zip(CUSTOM_ANGLE_COMPONENT_IDS, ANGLE_ROTATION_EDP_TYPES):
+    edp_types = angle_rotation_edp_types(config)
+    if len(edp_types) != int(config.custom_angle.hinge_positions_per_frame):
+        raise ValueError("custom_angle.edp_types 数量必须等于 custom_angle.hinge_positions_per_frame。")
+    for direction in component_directions(config):
+        for component_id, edp_type in zip(custom_angle_component_ids(config), edp_types):
             components.append(
                 PelicunComponent(
                     component_id,
@@ -198,8 +188,8 @@ def angle_components(config: StudyConfig) -> list[PelicunComponent]:
                     "ea",
                     _story_range(config),
                     direction,
-                    FRAME_COUNT_PER_DIRECTION,
-                    "One beam-end replaceable angle hinge position across five frames.",
+                    config.components.frame_count_per_direction,
+                    "One beam-end replaceable angle hinge position across configured frames.",
                     edp_type,
                 )
             )
@@ -209,7 +199,12 @@ def angle_components(config: StudyConfig) -> list[PelicunComponent]:
 def custom_angle_total_quantity(config: StudyConfig) -> float:
     """返回整栋建筑中自定义可更换角钢构件的总数量。"""
 
-    return FRAME_COUNT_PER_DIRECTION * BAY_COUNT_PER_FRAME * 2.0 * len(DIRECTIONS) * config.num_stories
+    return (
+        config.components.frame_count_per_direction
+        * config.custom_angle.hinge_positions_per_frame
+        * len(component_directions(config))
+        * config.num_stories
+    )
 
 
 def component_inventory(config: StudyConfig, system: str) -> list[PelicunComponent]:
@@ -217,7 +212,7 @@ def component_inventory(config: StudyConfig, system: str) -> list[PelicunCompone
 
     if system == "angle_mrf":
         return [
-            *column_base_components(),
+            *column_base_components(config),
             *angle_components(config),
         ]
     return standard_components(config)
@@ -244,23 +239,26 @@ def component_assignment_frame(config: StudyConfig, system: str) -> pd.DataFrame
 
 
 def custom_angle_model(
+    config: StudyConfig,
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
-    component_id: str = CUSTOM_ANGLE_COMPONENT_ID,
-    edp_type: str = ANGLE_ROTATION_EDP_TYPES[0],
+    component_id: str | None = None,
+    edp_type: str | None = None,
 ) -> CustomAngleModel:
     """返回按独立费用系数和工期系数缩放后的自定义角钢参数。"""
 
-    base = CustomAngleModel()
+    angle = config.custom_angle
     return CustomAngleModel(
-        component_id=component_id,
-        edp_type=edp_type,
-        demand_type=base.demand_type,
-        demand_unit=base.demand_unit,
-        limit_states=base.limit_states,
-        beta=base.beta,
-        base_cost_usd=tuple(angle_cost_factor * value for value in base.base_cost_usd),
-        base_time_days=tuple(angle_time_factor * value for value in base.base_time_days),
+        component_id=component_id or angle.component_id,
+        edp_type=edp_type or angle.edp_types[0],
+        demand_type=angle.demand_type,
+        demand_unit=angle.demand_unit,
+        limit_states=tuple(float(value) for value in angle.limit_states),
+        beta=float(angle.beta),
+        base_cost_usd=tuple(angle_cost_factor * float(value) for value in angle.base_cost_usd),
+        base_time_days=tuple(angle_time_factor * float(value) for value in angle.base_time_days),
+        cost_beta=float(angle.cost_beta),
+        time_beta=float(angle.time_beta),
     )
 
 
@@ -272,8 +270,8 @@ def custom_angle_components_for_mdof(
     """生成 MDOFModel ``LossAssessment(CustomComponents=...)`` 需要的角钢构件表。
 
     每层、每方向、每个梁端位置输入一行位置化自定义构件，需求类型为 IDA 中的
-    ``PRA1`` 至 ``PRA8``。每行数量为 5，表示同一方向 5 榀框架中相同梁端位置
-    的 5 个角钢节点铰构件。
+    ``PRA1`` 至 ``PRA8``。每行数量来自 ``components.frame_count_per_direction``，
+    表示同一方向各榀框架中相同梁端位置的角钢节点铰构件数量。
     """
 
     cmp_ids: list[str] = []
@@ -293,6 +291,7 @@ def custom_angle_components_for_mdof(
 
     for component in angle_components(config):
         model = custom_angle_model(
+            config,
             angle_cost_factor=angle_cost_factor,
             angle_time_factor=angle_time_factor,
             component_id=component.component_id,
@@ -308,9 +307,9 @@ def custom_angle_components_for_mdof(
             frag_theta_0.append(model.limit_states)
             frag_theta_1.append(tuple(model.beta for _ in model.limit_states))
             cost_theta_0.append(model.base_cost_usd)
-            cost_theta_1.append(tuple(0.30 for _ in model.base_cost_usd))
+            cost_theta_1.append(tuple(model.cost_beta for _ in model.base_cost_usd))
             time_theta_0.append(model.base_time_days)
-            time_theta_1.append(tuple(0.40 for _ in model.base_time_days))
+            time_theta_1.append(tuple(model.time_beta for _ in model.base_time_days))
             demand_offset.append(0)
             demand_directional.append(1)
 

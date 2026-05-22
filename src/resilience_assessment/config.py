@@ -24,6 +24,35 @@ class BuildingConfig:
 
 
 @dataclass(frozen=True)
+class ComponentConfig:
+    """结构构件数量统计所需的整栋建筑布置参数。"""
+
+    directions: list[str]
+    frame_count_per_direction: float
+    bay_count_per_frame: float
+    column_count_per_direction: float
+    mrf_one_side_connections_per_frame: float
+    mrf_two_side_connections_per_frame: float
+
+
+@dataclass(frozen=True)
+class CustomAngleConfig:
+    """自定义角钢节点铰构件的易损性、费用和工期参数。"""
+
+    component_id: str
+    hinge_positions_per_frame: float
+    edp_types: list[str]
+    demand_type: str
+    demand_unit: str
+    limit_states: list[float]
+    beta: float
+    base_cost_usd: list[float]
+    base_time_days: list[float]
+    cost_beta: float
+    time_beta: float
+
+
+@dataclass(frozen=True)
 class LossConfig:
     """损失分析控制参数和角钢敏感性参数。"""
 
@@ -90,6 +119,8 @@ class StudyConfig:
     ida_im_values_g: list[float]
     hazard_return_periods_year: dict[str, float]
     building: BuildingConfig
+    components: ComponentConfig
+    custom_angle: CustomAngleConfig
     loss: LossConfig
     pushover: PushoverConfig
 
@@ -116,6 +147,29 @@ def load_config(path: Path) -> StudyConfig:
 
     with path.open("r", encoding="utf-8") as file:
         raw = json.load(file)
+    component_raw = raw.get("components", {})
+    components = ComponentConfig(
+        directions=[str(v) for v in component_raw.get("directions", ["1", "2"])],
+        frame_count_per_direction=float(component_raw.get("frame_count_per_direction", 5.0)),
+        bay_count_per_frame=float(component_raw.get("bay_count_per_frame", 4.0)),
+        column_count_per_direction=float(component_raw.get("column_count_per_direction", 5.0)),
+        mrf_one_side_connections_per_frame=float(component_raw.get("mrf_one_side_connections_per_frame", 2.0)),
+        mrf_two_side_connections_per_frame=float(component_raw.get("mrf_two_side_connections_per_frame", 3.0)),
+    )
+    angle_raw = raw.get("custom_angle", {})
+    custom_angle = CustomAngleConfig(
+        component_id=str(angle_raw.get("component_id", "CUSTOM.REPLACEABLE_ANGLE")),
+        hinge_positions_per_frame=float(angle_raw.get("hinge_positions_per_frame", 8.0)),
+        edp_types=[str(v) for v in angle_raw.get("edp_types", [f"PRA{i}" for i in range(1, 9)])],
+        demand_type=str(angle_raw.get("demand_type", "Peak Link Rotation Angle")),
+        demand_unit=str(angle_raw.get("demand_unit", "rad")),
+        limit_states=[float(v) for v in angle_raw.get("limit_states", [0.006, 0.015, 0.035])],
+        beta=float(angle_raw.get("beta", 0.40)),
+        base_cost_usd=[float(v) for v in angle_raw.get("base_cost_usd", [250.0, 1000.0, 1800.0])],
+        base_time_days=[float(v) for v in angle_raw.get("base_time_days", [0.15, 0.50, 1.00])],
+        cost_beta=float(angle_raw.get("cost_beta", 0.30)),
+        time_beta=float(angle_raw.get("time_beta", 0.40)),
+    )
     loss_raw = raw["loss"]
     loss_config = LossConfig(
         collapse_drift_ratio=float(loss_raw["collapse_drift_ratio"]),
@@ -137,6 +191,8 @@ def load_config(path: Path) -> StudyConfig:
         ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
         building=BuildingConfig(**raw["building"]),
+        components=components,
+        custom_angle=custom_angle,
         loss=loss_config,
         pushover=PushoverConfig(
             target_roof_drift_ratio=float(raw.get("pushover", {}).get("target_roof_drift_ratio", 0.02)),

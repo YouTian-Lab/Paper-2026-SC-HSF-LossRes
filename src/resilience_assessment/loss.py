@@ -13,10 +13,10 @@ from MDOFModel.analysis import Collapse
 from MDOFModel.loss.PelicunLossAssessment import PelicunLossAssessment
 
 from .components import (
-    ANGLE_ROTATION_EDP_TYPES,
-    CUSTOM_ANGLE_COMPONENT_ID,
-    CUSTOM_ANGLE_COMPONENT_IDS,
+    angle_rotation_edp_types,
     component_inventory,
+    custom_angle_component_id,
+    custom_angle_component_ids,
     custom_angle_components_for_mdof,
     validate_standard_component_ids,
 )
@@ -79,6 +79,19 @@ def _loss_config_signature(config: StudyConfig) -> str:
                 for component in component_inventory(config, system)
             ]
             for system in config.systems
+        },
+        "custom_angle": {
+            "component_id": config.custom_angle.component_id,
+            "hinge_positions_per_frame": config.custom_angle.hinge_positions_per_frame,
+            "edp_types": config.custom_angle.edp_types,
+            "demand_type": config.custom_angle.demand_type,
+            "demand_unit": config.custom_angle.demand_unit,
+            "limit_states": config.custom_angle.limit_states,
+            "beta": config.custom_angle.beta,
+            "base_cost_usd": config.custom_angle.base_cost_usd,
+            "base_time_days": config.custom_angle.base_time_days,
+            "cost_beta": config.custom_angle.cost_beta,
+            "time_beta": config.custom_angle.time_beta,
         },
     }
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -145,7 +158,7 @@ def _system_ida_csv(ida: pd.DataFrame, system: str, output_dir: Path) -> Path:
         "tCurrent",
         "TotalTime",
     ]
-    for edp_type in ANGLE_ROTATION_EDP_TYPES:
+    for edp_type in angle_rotation_edp_types(config):
         if edp_type in ida.columns:
             mdof_columns.append(edp_type)
     available_columns = [column for column in mdof_columns if column in ida.columns]
@@ -249,8 +262,8 @@ def _explicit_structural_component_ids(config: StudyConfig, system: str) -> set[
         if component.category in {"structural", "replaceable_angle"}
     }
     if system == "angle_mrf":
-        structural_ids.add(CUSTOM_ANGLE_COMPONENT_ID)
-        structural_ids.update(CUSTOM_ANGLE_COMPONENT_IDS)
+        structural_ids.add(custom_angle_component_id(config))
+        structural_ids.update(custom_angle_component_ids(config))
     return structural_ids
 
 
@@ -474,7 +487,7 @@ def _run_system_loss(
     filtered = pd.read_csv(filtered_csv)
     if filtered.empty:
         return []
-    if system == "angle_mrf" and not set(ANGLE_ROTATION_EDP_TYPES).issubset(filtered.columns):
+    if system == "angle_mrf" and not set(angle_rotation_edp_types(config)).issubset(filtered.columns):
         raise ValueError("angle_mrf 损失评估需要 IDA 结果中的 PRA1--PRA8 转角 EDP；请先重新运行 IDA 阶段。")
 
     assessment = PelicunLossAssessment(
