@@ -24,7 +24,7 @@ from .config import StudyConfig
 from .utils import project_root
 
 M2_TO_FT2 = 10.7639104167
-LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_v1"
+LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_cost_v2"
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",

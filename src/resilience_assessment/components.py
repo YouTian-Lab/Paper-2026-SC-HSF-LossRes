@@ -51,7 +51,7 @@ class CustomAngleModel:
     demand_unit: str = "rad"
     limit_states: tuple[float, ...] = (0.006, 0.015, 0.035)
     beta: float = 0.40
-    base_cost_usd: tuple[float, ...] = (600.0, 1800.0, 5200.0)
+    base_cost_usd: tuple[float, ...] = (250.0, 1000.0, 1800.0)
     base_time_days: tuple[float, ...] = (0.08, 0.25, 0.70)
 
 
