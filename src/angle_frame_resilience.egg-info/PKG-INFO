@@ -8,6 +8,6 @@ Requires-Dist: pandas
 Requires-Dist: matplotlib
 Requires-Dist: scipy
 Requires-Dist: openseespy
-Requires-Dist: MDOFModel
+Requires-Dist: MDOFModel==0.7.0
 Provides-Extra: pelicun
 Requires-Dist: pelicun>=3.3; extra == "pelicun"

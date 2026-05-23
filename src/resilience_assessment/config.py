@@ -93,7 +93,8 @@ class StudyConfig:
         Hazard 锚点和可选三水准分析。
     ida_ground_motion_source:
         IDA 地震动来源。``fema_p695_default`` 表示使用 MDOFModel 内置的
-        FEMA P-695 默认远场 X/Y 记录对；``project_sle`` 表示使用项目内 SLE 记录。
+        FEMA P-695 默认远场 X/Y 记录对；由 MDOFModel ``IDA_2D`` 双向模式读取。
+        ``project_sle`` 表示使用项目内 SLE 记录。
     ida_max_records:
         IDA 记录数上限。为 ``None`` 时不限制记录数。
     ida_num_pool:

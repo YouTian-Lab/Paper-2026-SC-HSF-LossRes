@@ -104,8 +104,8 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
     """运行或复用 IDA 分析结果。
 
     默认情况下，如果 ``results/ida_results.csv`` 已覆盖当前配置要求的全部
-    ``system-record-IM`` 工况，则直接读取并返回；如果只缺少新增 Sa 点，则只补算缺失
-    的 ``system-record-IM`` 工况。
+    ``system-record-IM`` 工况，则直接读取并返回；若结果不完整，则调用 MDOFModel
+    ``IDA_2D.Analyze`` 的原生断点续算功能继续计算。
     """
 
     root = project_root()
@@ -124,16 +124,17 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
         ida_path.unlink()
 
     period_ref = _angle_frame_period(periods_path)
-    _stage(f"IDA_3D：开始计算双向记录对，参考周期 T1 = {period_ref:.3f} s")
+    _stage(f"IDA_2D：开始计算双向记录对，参考周期 T1 = {period_ref:.3f} s")
     ida = run_ida(
         config=config,
         period_ref_s=period_ref,
         im_values_g=config.ida_im_values_g,
         max_records=config.ida_max_records,
         checkpoint_path=ida_path,
+        restart=force_recompute,
     )
     ida.to_csv(ida_path, index=False)
-    _stage(f"IDA_3D：完成并写出 {len(ida)} 行结果")
+    _stage(f"IDA_2D：完成并写出 {len(ida)} 行结果")
     return ida
 
 
