@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+MODEL_VARIANTS = {"imk", "original"}
+
 
 @dataclass(frozen=True)
 class BuildingConfig:
@@ -86,6 +88,9 @@ class StudyConfig:
         各层层高，单位为 mm。
     systems:
         需要对比的结构体系名称。
+    model_variant:
+        OpenSeesPy 模型版本。``imk`` 使用梁端 IMK 节点模型；``original`` 使用原始
+        分布塑性梁/角钢混合铰模型。
     levels:
         设计地震水准名称，用于危险性锚点或可选三水准分析。
     ground_motion_dir:
@@ -99,6 +104,8 @@ class StudyConfig:
         IDA 记录数上限。为 ``None`` 时不限制记录数。
     ida_num_pool:
         MDOFModel IDA 并行进程数。
+    ida_analysis_delta_t:
+        IDA 有限元动力分析步长，单位为 s；也可设为 ``AsInRecord`` 使用地震波原始步长。
     ida_im_values_g:
         IDA 分析采用的谱加速度强度点，单位为 g。
     hazard_return_periods_year:
@@ -112,11 +119,13 @@ class StudyConfig:
     num_stories: int
     story_heights_mm: list[float]
     systems: list[str]
+    model_variant: str
     levels: list[str]
     ground_motion_dir: str
     ida_ground_motion_source: str
     ida_max_records: int | None
     ida_num_pool: int
+    ida_analysis_delta_t: float | str
     ida_im_values_g: list[float]
     hazard_return_periods_year: dict[str, float]
     building: BuildingConfig
@@ -130,6 +139,27 @@ class StudyConfig:
         """返回结构总高度，单位为 mm。"""
 
         return sum(self.story_heights_mm)
+
+
+def _parse_ida_analysis_delta_t(value: object) -> float | str:
+    """解析 IDA 动力分析步长配置。
+
+    配置值为数字时表示固定有限元分析步长；配置为 ``AsInRecord`` 时表示沿用地震动
+    文件的原始时间步长。默认采用 0.2 s，用于节省批量 IDA 的计算时间。
+    """
+
+    if value is None:
+        return 0.2
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lower() == "asinrecord":
+            return "AsInRecord"
+        parsed = float(text)
+    else:
+        parsed = float(value)
+    if parsed <= 0.0:
+        raise ValueError("ida_analysis_delta_t 必须为正数，或设为 AsInRecord。")
+    return parsed
 
 
 def load_config(path: Path) -> StudyConfig:
@@ -148,6 +178,10 @@ def load_config(path: Path) -> StudyConfig:
 
     with path.open("r", encoding="utf-8") as file:
         raw = json.load(file)
+    model_variant = str(raw.get("model_variant", "imk")).strip().lower()
+    if model_variant not in MODEL_VARIANTS:
+        allowed = ", ".join(sorted(MODEL_VARIANTS))
+        raise ValueError(f"model_variant 必须为以下之一：{allowed}。")
     component_raw = raw.get("components", {})
     components = ComponentConfig(
         directions=[str(v) for v in component_raw.get("directions", ["1", "2"])],
@@ -184,11 +218,13 @@ def load_config(path: Path) -> StudyConfig:
         num_stories=int(raw["num_stories"]),
         story_heights_mm=[float(v) for v in raw["story_heights_mm"]],
         systems=list(raw["systems"]),
+        model_variant=model_variant,
         levels=list(raw["levels"]),
         ground_motion_dir=str(raw["ground_motion_dir"]),
         ida_ground_motion_source=str(raw.get("ida_ground_motion_source", "project_sle")),
         ida_max_records=None if raw.get("ida_max_records") is None else int(raw.get("ida_max_records", 5)),
         ida_num_pool=int(raw.get("ida_num_pool", 8)),
+        ida_analysis_delta_t=_parse_ida_analysis_delta_t(raw.get("ida_analysis_delta_t", 0.2)),
         ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
         building=BuildingConfig(**raw["building"]),

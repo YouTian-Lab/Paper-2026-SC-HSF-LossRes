@@ -8,15 +8,15 @@ import openseespy.opensees as ops
 
 from .config import StudyConfig
 from .edp import extract_edp
-from .models import model_angle_mrf, model_mrf, opensees_common
+from .models import model_module_for_system, opensees_common
 from .records import GroundMotion, read_motion_csv
 from .utils import project_root
 
 
-def _load_fem_modules(system: str):
+def _load_fem_modules(config: StudyConfig, system: str):
     """根据结构体系返回内置模型模块和共用分析函数。"""
 
-    model = model_mrf if system == "mrf" else model_angle_mrf
+    model = model_module_for_system(system, config.model_variant)
     return model, opensees_common
 
 
@@ -78,7 +78,7 @@ def run_single_motion(
     输入、recorder 设置、动力分析和 EDP 提取。
     """
 
-    model, common = _load_fem_modules(system)
+    model, common = _load_fem_modules(config, system)
     data_dir.mkdir(parents=True, exist_ok=True)
     ops.wipe()
     status: dict[str, float | str | bool] = {

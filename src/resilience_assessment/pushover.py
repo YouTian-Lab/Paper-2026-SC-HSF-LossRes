@@ -12,6 +12,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 import numpy as np
 import openseespy.opensees as ops
@@ -46,6 +47,14 @@ SECTION_TITLE_FONT_SIZE = 6.0
 SECTION_LABEL_FONT_SIZE = 5.0
 SECTION_DIMENSION_FONT_SIZE = 4.5
 SECTION_NOTE_FONT_SIZE = 4.5
+
+ELEMENT_STYLES = {
+    "column": ("Columns", BASE_COLORS["gold"], 1.0, "solid"),
+    "elastic_beam": ("Elastic beams", BASE_COLORS["blue"], 0.9, "solid"),
+    "imk_hinge": ("IMK hinges", BASE_COLORS["purple"], 0.0, "solid"),
+    "rigid_arm": ("Rigid arms", BASE_COLORS["green"], 0.8, (0, (3, 2))),
+    "other": ("Other elements", _lighten(BASE_COLORS["green"], 0.60), 0.5, "solid"),
+}
 
 
 def _figure_from_general_model_wrapper(path: Path) -> None:
@@ -136,6 +145,89 @@ def _shrink_model_labels(ax: plt.Axes) -> None:
             text.set_color(_darken(BASE_COLORS["purple"], 0.25))
 
 
+def _element_type(ele_tag: int) -> str:
+    """按单元标签规则识别构件类型，用于模型图配色。"""
+
+    if 10000 <= ele_tag < 20000:
+        return "column"
+    if 20000 <= ele_tag < 30000:
+        return "elastic_beam"
+    if 40000 <= ele_tag < 50000:
+        return "imk_hinge"
+    if 50000 <= ele_tag < 60000:
+        return "rigid_arm"
+    return "other"
+
+
+def _node_xy(node_tag: int) -> tuple[float, float]:
+    """返回 OpenSees 节点的二维坐标。"""
+
+    coord = ops.nodeCoord(node_tag)
+    return float(coord[0]), float(coord[1])
+
+
+def _draw_colored_model(ax: plt.Axes) -> None:
+    """按构件类型绘制彩色模型图，不显示节点编号。"""
+
+    used_types: set[str] = set()
+    for ele_tag in sorted(ops.getEleTags()):
+        nodes = ops.eleNodes(ele_tag)
+        if len(nodes) < 2:
+            continue
+        x_i, y_i = _node_xy(nodes[0])
+        x_j, y_j = _node_xy(nodes[1])
+        ele_type = _element_type(int(ele_tag))
+        label, color, linewidth, linestyle = ELEMENT_STYLES[ele_type]
+        used_types.add(ele_type)
+        if abs(x_i - x_j) < 1.0e-9 and abs(y_i - y_j) < 1.0e-9:
+            ax.plot(
+                x_i,
+                y_i,
+                marker="o",
+                markersize=2.8,
+                markerfacecolor="white",
+                markeredgecolor=color,
+                markeredgewidth=0.8,
+                linestyle="None",
+                zorder=4,
+            )
+        else:
+            ax.plot(
+                [x_i, x_j],
+                [y_i, y_j],
+                color=color,
+                linewidth=linewidth,
+                linestyle=linestyle,
+                solid_capstyle="round",
+                zorder=2 if ele_type != "rigid_arm" else 1,
+            )
+
+    handles = []
+    for ele_type, (label, color, linewidth, linestyle) in ELEMENT_STYLES.items():
+        if ele_type not in used_types:
+            continue
+        if ele_type == "imk_hinge":
+            handles.append(
+                Line2D(
+                    [0],
+                    [0],
+                    marker="o",
+                    color="none",
+                    markerfacecolor="white",
+                    markeredgecolor=color,
+                    markeredgewidth=0.8,
+                    markersize=3.6,
+                    label=label,
+                )
+            )
+        else:
+            handles.append(Line2D([0], [0], color=color, linewidth=max(linewidth, 0.8), linestyle=linestyle, label=label))
+    ax.legend(handles=handles, loc="lower left", frameon=False, fontsize=6.0, handlelength=1.8)
+    ax.set_aspect("equal", adjustable="box")
+    ax.margins(x=0.06, y=0.04)
+    ax.axis("off")
+
+
 def _save_model_with_sections(wrapper, system: str, color: str, path: Path) -> None:
     """绘制左侧模型和右侧截面示意的组合图。"""
 
@@ -144,30 +236,15 @@ def _save_model_with_sections(wrapper, system: str, color: str, path: Path) -> N
     grid = fig.add_gridspec(1, 2, width_ratios=[2.35, 1.0], wspace=0.06)
     ax_model = fig.add_subplot(grid[0, 0])
     ax_sections = fig.add_subplot(grid[0, 1])
-    wrapper.PlotModel(
-        node_labels=1,
-        element_labels=1,
-        offset_nd_label=True,
-        axis_off=1,
-        local_axes=False,
-        fig_wi_he=DEFAULT_FIGURE_SIZE_IN,
-        ax=ax_model,
-        fmt_model={
-            "color": color,
-            "linestyle": "solid",
-            "linewidth": 0.7,
-            "marker": "o",
-            "markersize": 1.8,
-            "markerfacecolor": "white",
-            "markeredgewidth": 0.4,
-        },
-    )
-    _shrink_model_labels(ax_model)
+    ops.wipe()
+    wrapper.build_model_func()
+    _draw_colored_model(ax_model)
     _draw_section_panel(ax_sections, system)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.subplots_adjust(left=0.02, right=0.98, bottom=0.04, top=0.96, wspace=0.05)
     fig.savefig(path)
     plt.close(fig)
+    ops.wipe()
 
 
 def _plot_model_and_mode(config: StudyConfig, system: str, out: Path) -> None:
@@ -212,8 +289,8 @@ def _plot_model_and_mode(config: StudyConfig, system: str, out: Path) -> None:
 def run_model_plot_stage(config: StudyConfig) -> None:
     """绘制两个结构体系的模型图和模态振型图。
 
-    该函数是模型绘图步骤的对外入口，内部调用 MDOFModel 的
-    ``GeneralModelWrapper.PlotModel`` 和 ``GeneralModelWrapper.Plot_Mode_Shape``。
+    该函数是模型绘图步骤的对外入口，内部使用 ``GeneralModelWrapper`` 建立模型，
+    并按构件类型绘制彩色模型图；模态图仍通过 OpenSees/opsvis 静态绘制。
     """
 
     out = project_root() / "figures"

@@ -21,7 +21,7 @@ from scipy.stats import norm
 from MDOFModel.analysis import Collapse
 
 from .config import StudyConfig
-from .ida import ANGLE_IDA_SCHEMA, BASE_IDA_SCHEMA
+from .ida import angle_ida_schema, base_ida_schema, compatible_ida_schemas
 from .loss import component_repair_cost_contributions
 from .utils import project_root
 
@@ -393,10 +393,10 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
                     for row in params.itertuples(index=False)
                 }
                 current = {
-                    system: ANGLE_IDA_SCHEMA if system == "angle_mrf" else BASE_IDA_SCHEMA
+                    system: compatible_ida_schemas(config, system)
                     for system in config.systems
                 }
-                if all(schema_by_system.get(system) == schema for system, schema in current.items()):
+                if all(schema_by_system.get(system) in schemas for system, schemas in current.items()):
                     return params
         except Exception:
             pass
@@ -426,7 +426,7 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
                     "median_g": float(fit["median"]),
                     "logstd": float(fit["logstd"]),
                     "drift_limit": config.loss.collapse_drift_ratio,
-                    "source_ida_schema": ANGLE_IDA_SCHEMA if system == "angle_mrf" else BASE_IDA_SCHEMA,
+                    "source_ida_schema": angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config),
                 }
             )
         except Exception:

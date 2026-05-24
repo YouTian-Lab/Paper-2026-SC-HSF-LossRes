@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 from math import sqrt
+import inspect
 from types import SimpleNamespace
 from typing import Literal
 
@@ -217,21 +220,36 @@ def generate_steel_w_imk_parameters(
         weight_per_length,
         properties=properties,
     )
-    material = SteelWIMKMaterialCreator(
-        model,
-        elastic_section,
-        yield_stress_mpa * MPA_TO_KSI,
-        element_length_mm * MM_TO_INCH,
-        unbraced_length_mm / shear_span_mm,
-        shear_span_mm / element_length_mm,
-        rbs_factor,
-        consider_composite,
-        axial_load_ratio,
-        direction=direction,
-        moment_modifier=moment_modifier,
-        n_parameter=n_parameter,
-        warn=warn,
-    ).generate()
+    creator_kwargs = {
+        "direction": direction,
+        "moment_modifier": moment_modifier,
+        "n_parameter": n_parameter,
+    }
+    # 不同 osmg 版本对 warn 参数的支持不一致；这里保留本函数接口，同时兼容旧版构造器。
+    if "warn" in inspect.signature(SteelWIMKMaterialCreator).parameters:
+        creator_kwargs["warn"] = warn
+    def _create_material():
+        """调用 osmg 生成 IMK 材料对象，并把版本差异限制在本函数内部。"""
+
+        return SteelWIMKMaterialCreator(
+            model,
+            elastic_section,
+            yield_stress_mpa * MPA_TO_KSI,
+            element_length_mm * MM_TO_INCH,
+            unbraced_length_mm / shear_span_mm,
+            shear_span_mm / element_length_mm,
+            rbs_factor,
+            consider_composite,
+            axial_load_ratio,
+            **creator_kwargs,
+        ).generate()
+
+    if warn:
+        material = _create_material()
+    else:
+        # osmg 的部分版本即便没有 warn 参数也会直接打印回归范围警告；批量建模时默认静默。
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            material = _create_material()
 
     return {
         "Ke": material.K0 * KIP_IN_TO_N_MM,

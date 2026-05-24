@@ -17,14 +17,65 @@ from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
 from .components import angle_rotation_edp_types
 from .config import StudyConfig
-from .models import model_angle_mrf, model_mrf, opensees_common
+from .models import model_angle_mrf as model_angle_mrf_original
+from .models import model_angle_mrf_imk, model_mrf as model_mrf_original, model_mrf_imk
+from .models import opensees_common
 from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
 from .utils import project_root
 
 
 G_FACTOR = 9800.0
-ANGLE_IDA_SCHEMA = "angle_rotation_pra8_ida2d_bidir_v1"
-BASE_IDA_SCHEMA = "standard_edp_ida2d_bidir_v1"
+LEGACY_BASE_IDA_SCHEMA = "standard_edp_ida2d_bidir_v1"
+LEGACY_ANGLE_IDA_SCHEMA = "angle_rotation_pra8_ida2d_bidir_v1"
+
+
+def base_ida_schema(config: StudyConfig) -> str:
+    """返回普通 MRF 当前模型版本对应的 IDA EDP schema。"""
+
+    return f"standard_edp_ida2d_bidir_{config.model_variant}_v1"
+
+
+def angle_ida_schema(config: StudyConfig) -> str:
+    """返回 Angle-MRF 当前模型版本对应的 IDA EDP schema。"""
+
+    return f"angle_rotation_pra8_ida2d_bidir_{config.model_variant}_v1"
+
+
+def compatible_ida_schemas(config: StudyConfig, system: str) -> tuple[str, ...]:
+    """返回当前配置可复用的 IDA schema。
+
+    ``model_variant`` 配置项加入前，原模型结果使用不带模型版本后缀的 schema。
+    对 ``original`` 模型，这些旧结果与当前模型物理含义一致，因此允许直接复用；
+    ``imk`` 模型必须使用带 ``imk`` 后缀的新 schema。
+    """
+
+    current = angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config)
+    if config.model_variant == "original":
+        legacy = LEGACY_ANGLE_IDA_SCHEMA if system == "angle_mrf" else LEGACY_BASE_IDA_SCHEMA
+        return (current, legacy)
+    return (current,)
+
+
+def _ida_analysis_delta_t_signature(value: object) -> str:
+    """返回用于缓存签名和结果表检查的动力分析步长标识。"""
+
+    if isinstance(value, str) and value.strip().lower() == "asinrecord":
+        return "AsInRecord"
+    return f"{float(value):.8g}"
+
+
+def _row_matches_ida_analysis_delta_t(row: pd.Series, config: StudyConfig) -> bool:
+    """判断既有 IDA 结果行是否采用了当前配置的有限元分析步长。"""
+
+    expected = _ida_analysis_delta_t_signature(config.ida_analysis_delta_t)
+    if "ida_analysis_delta_t" not in row.index or pd.isna(row.get("ida_analysis_delta_t")):
+        # 旧结果没有记录该列，等价于早期默认的 AsInRecord；若当前改为固定步长则不能复用。
+        return expected == "AsInRecord"
+    try:
+        actual = _ida_analysis_delta_t_signature(row.get("ida_analysis_delta_t"))
+    except (TypeError, ValueError):
+        actual = str(row.get("ida_analysis_delta_t")).strip()
+    return actual == expected
 
 
 def _angle_rotation_positions(config: StudyConfig) -> tuple[tuple[str, int, int], ...]:
@@ -63,17 +114,38 @@ class PreparedRecord:
     seed_sa_g: float
 
 
-def _build_mrf_for_mdof() -> None:
-    """建立普通 MRF 模型，供 GeneralModelWrapper 反复调用。"""
+def _build_mrf_original_for_mdof() -> None:
+    """建立原始普通 MRF 模型，供 GeneralModelWrapper 反复调用。"""
 
-    model_mrf.build_model()
+    model_mrf_original.build_model()
 
 
-def _build_angle_mrf_for_mdof() -> None:
-    """建立角钢 MRF 模型，并补充 MDOFModel 自动重力分析需要的楼层质量。"""
+def _build_angle_mrf_original_for_mdof() -> None:
+    """建立原始角钢 MRF 模型，并补充 MDOFModel 自动重力分析需要的楼层质量。"""
 
-    model_angle_mrf.build_model()
+    model_angle_mrf_original.build_model()
     opensees_common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
+
+
+def _build_mrf_imk_for_mdof() -> None:
+    """建立 IMK 普通 MRF 模型，供 GeneralModelWrapper 反复调用。"""
+
+    model_mrf_imk.build_model()
+
+
+def _build_angle_mrf_imk_for_mdof() -> None:
+    """建立 IMK 角钢 MRF 模型，并补充 MDOFModel 自动重力分析需要的楼层质量。"""
+
+    model_angle_mrf_imk.build_model()
+    opensees_common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
+
+
+def _build_func_for_system(config: StudyConfig, system: str):
+    """根据配置返回可 pickle 的顶层建模函数。"""
+
+    if config.model_variant == "original":
+        return _build_mrf_original_for_mdof if system == "mrf" else _build_angle_mrf_original_for_mdof
+    return _build_mrf_imk_for_mdof if system == "mrf" else _build_angle_mrf_imk_for_mdof
 
 
 def _angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int, ...]], ...]:
@@ -242,7 +314,7 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
 
     floor_nodes = [story * 100 + 3 for story in range(1, config.num_stories + 1)]
     base_nodes = [1, 2, 3, 4, 5]
-    build_func = _build_mrf_for_mdof if system == "mrf" else _build_angle_mrf_for_mdof
+    build_func = _build_func_for_system(config, system)
     wrapper = GeneralModelWrapper(
         build_model_func=build_func,
         floor_nodes=floor_nodes,
@@ -253,7 +325,13 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
     )
     # OpenSees 的 Path timeSeries 对中文工作目录不够稳健；这里只把求解器 scratch
     # 文件放到系统临时目录的 ASCII 子目录，正式输入、结果和图件仍保存在项目内。
-    wrapper.TmpDir = Path(tempfile.gettempdir()) / "angle_frame_resilience" / "mdof_opensees" / system
+    wrapper.TmpDir = (
+        Path(tempfile.gettempdir())
+        / "angle_frame_resilience"
+        / "mdof_opensees"
+        / config.model_variant
+        / system
+    )
     if system == "angle_mrf":
         _configure_angle_rotation_edp(wrapper, config)
     return wrapper
@@ -513,6 +591,7 @@ def _normalize_mdof_ida(
         return seed_pair_cache[key]
 
     frame["system"] = system
+    frame["ida_analysis_delta_t"] = _ida_analysis_delta_t_signature(config.ida_analysis_delta_t)
     frame["IM_g"] = frame["IM"].astype(float)
     frame["success"] = frame["Iffinish"].astype(bool)
     if _is_bidir_ida_frame(frame):
@@ -552,13 +631,13 @@ def _normalize_mdof_ida(
         )
         if has_angle_edp:
             frame["max_hinge_rotation"] = frame.apply(lambda row: _max_angle_rotation_from_row(row, config), axis=1)
-            frame["ida_edp_schema"] = ANGLE_IDA_SCHEMA
+            frame["ida_edp_schema"] = angle_ida_schema(config)
         else:
             frame["max_hinge_rotation"] = np.nan
             frame["ida_edp_schema"] = "missing_angle_rotation"
     else:
         frame["max_hinge_rotation"] = 0.0
-        frame["ida_edp_schema"] = BASE_IDA_SCHEMA
+        frame["ida_edp_schema"] = base_ida_schema(config)
     return _add_story_columns(frame, config)
 
 
@@ -582,6 +661,7 @@ def _ida_raw_checkpoint_path(
     period_ref_s: float,
     im_values_g: list[float],
     record_names: list[str],
+    schema_override: str | None = None,
 ) -> Path:
     """返回 MDOFModel ``IDA_2D.Analyze`` 使用的原始断点续算文件路径。
 
@@ -591,12 +671,13 @@ def _ida_raw_checkpoint_path(
     配置变化后误跳过旧工况。
     """
 
-    schema = ANGLE_IDA_SCHEMA if system == "angle_mrf" else BASE_IDA_SCHEMA
+    schema = schema_override or (angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config))
     payload = {
         "backend": "MDOFModel.IDA_2D",
         "schema": schema,
         "system": system,
         "period_ref_s": round(float(period_ref_s), 6),
+        "analysis_delta_t": _ida_analysis_delta_t_signature(config.ida_analysis_delta_t),
         "im_values_g": [round(float(value), 8) for value in im_values_g],
         "record_names": list(record_names),
         "ground_motion_source": config.ida_ground_motion_source,
@@ -606,6 +687,32 @@ def _ida_raw_checkpoint_path(
         json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
     ).hexdigest()[:12]
     return project_root() / "tmp" / "ida" / f"mdof_ida2d_{system}_{signature}.csv"
+
+
+def _select_ida_raw_checkpoint(
+    config: StudyConfig,
+    system: str,
+    period_ref_s: float,
+    im_values_g: list[float],
+    record_names: list[str],
+) -> Path:
+    """选择 MDOFModel 原始断点文件，优先使用当前 schema，必要时兼容旧 schema。"""
+
+    current = _ida_raw_checkpoint_path(config, system, period_ref_s, im_values_g, record_names)
+    if current.exists():
+        return current
+    for schema in compatible_ida_schemas(config, system)[1:]:
+        legacy = _ida_raw_checkpoint_path(
+            config,
+            system,
+            period_ref_s,
+            im_values_g,
+            record_names,
+            schema_override=schema,
+        )
+        if legacy.exists():
+            return legacy
+    return current
 
 
 def _ida_case_index_from_frame(frame: pd.DataFrame) -> pd.MultiIndex:
@@ -630,10 +737,12 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     system = str(row.get("system", ""))
     if not {"EQRecord_X", "EQRecord_Y", "MaxDrift_X", "MaxDrift_Y"}.issubset(row.index):
         return False
-    if system != "angle_mrf":
-        return str(row.get("ida_edp_schema", "")) == BASE_IDA_SCHEMA
-    if str(row.get("ida_edp_schema", "")) != ANGLE_IDA_SCHEMA:
+    if str(row.get("ida_edp_schema", "")) not in compatible_ida_schemas(config, system):
         return False
+    if not _row_matches_ida_analysis_delta_t(row, config):
+        return False
+    if system != "angle_mrf":
+        return True
     for edp in angle_rotation_edp_types(config):
         if f"{edp}_X" not in row.index or f"{edp}_Y" not in row.index:
             return False
@@ -739,7 +848,7 @@ def run_ida(
         if not record_pairs:
             continue
 
-        raw_checkpoint = _ida_raw_checkpoint_path(config, system, period_ref_s, im_values_g, record_names)
+        raw_checkpoint = _select_ida_raw_checkpoint(config, system, period_ref_s, im_values_g, record_names)
         raw_checkpoint.parent.mkdir(parents=True, exist_ok=True)
         wrapper = create_general_model_wrapper(config, system)
         analyzer = mdof_ida_2d.IDAAnalysis(wrapper)
@@ -747,7 +856,7 @@ def run_ida(
             IM_list=[float(value) for value in im_values_g],
             period=float(period_ref_s),
             records=record_pairs,
-            DeltaT="AsInRecord",
+            DeltaT=config.ida_analysis_delta_t,
             NumPool=min(max(1, config.ida_num_pool), len(record_pairs)),
             ExtraEDP=_extra_edp_for_system(system, config),
             output_csv=raw_checkpoint,
@@ -772,7 +881,10 @@ def run_ida(
         final = final.loc[keep_current_schema].reset_index(drop=True)
     if "ida_edp_schema" not in final.columns:
         final["ida_edp_schema"] = ""
-    final.loc[(final["system"].astype(str) != "angle_mrf") & (final["ida_edp_schema"].astype(str) == ""), "ida_edp_schema"] = BASE_IDA_SCHEMA
+    final.loc[
+        (final["system"].astype(str) != "angle_mrf") & (final["ida_edp_schema"].astype(str) == ""),
+        "ida_edp_schema",
+    ] = base_ida_schema(config)
     if checkpoint_path is not None:
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         final.to_csv(checkpoint_path, index=False)

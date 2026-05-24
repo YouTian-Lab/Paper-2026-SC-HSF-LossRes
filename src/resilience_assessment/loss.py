@@ -25,7 +25,6 @@ from .config import StudyConfig
 from .utils import project_root
 
 M2_TO_FT2 = 10.7639104167
-LOSS_RESULT_SCHEMA_VERSION = "custom_angle_pra8_ida2d_bidir_cost_time_v1"
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",
@@ -50,10 +49,17 @@ OCCUPANCY_TO_MDOF = {
 }
 
 
+def loss_result_schema_version(config: StudyConfig) -> str:
+    """返回当前模型版本对应的损失结果 schema。"""
+
+    return f"custom_angle_pra8_ida2d_bidir_{config.model_variant}_cost_time_v1"
+
+
 def _loss_config_signature(config: StudyConfig) -> str:
     """生成损失评估输入配置签名，避免复用旧构件数量对应的缓存结果。"""
 
     payload = {
+        "model_variant": config.model_variant,
         "building": {
             "occupancy": config.building.occupancy,
             "story_area_m2": config.building.story_area_m2,
@@ -61,7 +67,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
             "replacement_time_days": config.building.replacement_time_days,
         },
         "loss": {
-            "result_schema_version": LOSS_RESULT_SCHEMA_VERSION,
+            "result_schema_version": loss_result_schema_version(config),
             "collapse_drift_ratio": config.loss.collapse_drift_ratio,
             "irreparable_residual_drift_ratio": config.loss.irreparable_residual_drift_ratio,
             "angle_cost_factor_scenarios": config.loss.angle_cost_factor_scenarios,
