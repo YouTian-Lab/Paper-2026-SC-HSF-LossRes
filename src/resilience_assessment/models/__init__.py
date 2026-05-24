@@ -11,15 +11,15 @@ def model_module_for_system(system: str, model_variant: str = "imk"):
     system:
         结构体系名称，支持 ``mrf`` 和 ``angle_mrf``。
     model_variant:
-        模型版本。``imk`` 表示梁端 IMK 节点模型；``original`` 表示原始
-        分布塑性梁/角钢混合铰模型。
+        模型版本。``imk`` 只把普通 MRF 的梁端替换为 IMK 节点；Angle-MRF
+        始终保留原始角钢节点铰。``original`` 表示两个体系都使用原始模型。
     """
 
     variant = str(model_variant).strip().lower()
     if variant == "imk":
-        from . import model_angle_mrf_imk, model_mrf_imk
+        from . import model_angle_mrf, model_mrf_imk
 
-        return model_mrf_imk if system == "mrf" else model_angle_mrf_imk
+        return model_mrf_imk if system == "mrf" else model_angle_mrf
     if variant == "original":
         from . import model_angle_mrf, model_mrf
 

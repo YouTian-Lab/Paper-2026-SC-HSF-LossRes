@@ -18,7 +18,7 @@ from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 from .components import angle_rotation_edp_types
 from .config import StudyConfig
 from .models import model_angle_mrf as model_angle_mrf_original
-from .models import model_angle_mrf_imk, model_mrf as model_mrf_original, model_mrf_imk
+from .models import model_mrf as model_mrf_original, model_mrf_imk
 from .models import opensees_common
 from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
 from .utils import project_root
@@ -29,28 +29,40 @@ LEGACY_BASE_IDA_SCHEMA = "standard_edp_ida2d_bidir_v1"
 LEGACY_ANGLE_IDA_SCHEMA = "angle_rotation_pra8_ida2d_bidir_v1"
 
 
+def effective_model_variant(config: StudyConfig, system: str) -> str:
+    """返回指定体系实际使用的模型版本。
+
+    ``model_variant=imk`` 只作用于普通 MRF；Angle-MRF 始终保留原始角钢节点铰，
+    因此其 IDA 缓存和临时目录也按 ``original`` 处理。
+    """
+
+    if system == "angle_mrf":
+        return "original"
+    return config.model_variant
+
+
 def base_ida_schema(config: StudyConfig) -> str:
     """返回普通 MRF 当前模型版本对应的 IDA EDP schema。"""
 
-    return f"standard_edp_ida2d_bidir_{config.model_variant}_v1"
+    return f"standard_edp_ida2d_bidir_{effective_model_variant(config, 'mrf')}_v1"
 
 
 def angle_ida_schema(config: StudyConfig) -> str:
     """返回 Angle-MRF 当前模型版本对应的 IDA EDP schema。"""
 
-    return f"angle_rotation_pra8_ida2d_bidir_{config.model_variant}_v1"
+    return f"angle_rotation_pra8_ida2d_bidir_{effective_model_variant(config, 'angle_mrf')}_v1"
 
 
 def compatible_ida_schemas(config: StudyConfig, system: str) -> tuple[str, ...]:
     """返回当前配置可复用的 IDA schema。
 
     ``model_variant`` 配置项加入前，原模型结果使用不带模型版本后缀的 schema。
-    对 ``original`` 模型，这些旧结果与当前模型物理含义一致，因此允许直接复用；
-    ``imk`` 模型必须使用带 ``imk`` 后缀的新 schema。
+    当某个体系实际使用 ``original`` 模型时，这些旧结果与当前模型物理含义一致，
+    因此允许直接复用；普通 MRF 的 ``imk`` 模型必须使用带 ``imk`` 后缀的新 schema。
     """
 
     current = angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config)
-    if config.model_variant == "original":
+    if effective_model_variant(config, system) == "original":
         legacy = LEGACY_ANGLE_IDA_SCHEMA if system == "angle_mrf" else LEGACY_BASE_IDA_SCHEMA
         return (current, legacy)
     return (current,)
@@ -133,19 +145,14 @@ def _build_mrf_imk_for_mdof() -> None:
     model_mrf_imk.build_model()
 
 
-def _build_angle_mrf_imk_for_mdof() -> None:
-    """建立 IMK 角钢 MRF 模型，并补充 MDOFModel 自动重力分析需要的楼层质量。"""
-
-    model_angle_mrf_imk.build_model()
-    opensees_common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
-
-
 def _build_func_for_system(config: StudyConfig, system: str):
     """根据配置返回可 pickle 的顶层建模函数。"""
 
+    if system == "angle_mrf":
+        return _build_angle_mrf_original_for_mdof
     if config.model_variant == "original":
-        return _build_mrf_original_for_mdof if system == "mrf" else _build_angle_mrf_original_for_mdof
-    return _build_mrf_imk_for_mdof if system == "mrf" else _build_angle_mrf_imk_for_mdof
+        return _build_mrf_original_for_mdof
+    return _build_mrf_imk_for_mdof
 
 
 def _angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int, ...]], ...]:
@@ -329,7 +336,7 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
         Path(tempfile.gettempdir())
         / "angle_frame_resilience"
         / "mdof_opensees"
-        / config.model_variant
+        / effective_model_variant(config, system)
         / system
     )
     if system == "angle_mrf":
@@ -850,6 +857,13 @@ def run_ida(
 
         raw_checkpoint = _select_ida_raw_checkpoint(config, system, period_ref_s, im_values_g, record_names)
         raw_checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        print(
+            "[IDA_2D] "
+            f"{system}: DeltaT = {_ida_analysis_delta_t_signature(config.ida_analysis_delta_t)} s, "
+            f"records = {len(record_pairs)}, IM points = {len(im_values_g)}, "
+            f"checkpoint = {raw_checkpoint.name}",
+            flush=True,
+        )
         wrapper = create_general_model_wrapper(config, system)
         analyzer = mdof_ida_2d.IDAAnalysis(wrapper)
         raw = analyzer.Analyze(

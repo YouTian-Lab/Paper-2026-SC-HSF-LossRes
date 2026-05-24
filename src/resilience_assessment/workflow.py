@@ -124,7 +124,10 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
         ida_path.unlink()
 
     period_ref = _angle_frame_period(periods_path)
-    _stage(f"IDA_2D：开始计算双向记录对，参考周期 T1 = {period_ref:.3f} s")
+    _stage(
+        f"IDA_2D：开始计算双向记录对，参考周期 T1 = {period_ref:.3f} s，"
+        f"分析步长 DeltaT = {config.ida_analysis_delta_t}"
+    )
     ida = run_ida(
         config=config,
         period_ref_s=period_ref,

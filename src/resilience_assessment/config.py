@@ -89,8 +89,8 @@ class StudyConfig:
     systems:
         需要对比的结构体系名称。
     model_variant:
-        OpenSeesPy 模型版本。``imk`` 使用梁端 IMK 节点模型；``original`` 使用原始
-        分布塑性梁/角钢混合铰模型。
+        OpenSeesPy 模型版本。``imk`` 仅将普通 MRF 梁端替换为 IMK 节点，
+        Angle-MRF 仍保留原始角钢节点铰；``original`` 使用两个体系的原始模型。
     levels:
         设计地震水准名称，用于危险性锚点或可选三水准分析。
     ground_motion_dir:
