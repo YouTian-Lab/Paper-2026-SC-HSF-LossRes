@@ -18,10 +18,8 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
 
-from MDOFModel.analysis import Collapse
-
 from .config import StudyConfig
-from .ida import angle_ida_schema, base_ida_schema, compatible_ida_schemas
+from .ida import _ida_analysis_delta_t_signature, angle_ida_schema, base_ida_schema, compatible_ida_schemas
 from .loss import component_repair_cost_contributions
 from .utils import project_root
 
@@ -233,6 +231,7 @@ def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
         )
     ax.set_xlabel("Peak interstory drift ratio (%)")
     ax.set_ylabel(r"$S_a(T_1)$ (g)")
+    ax.set_xlim(0.0, 20)
 
 
 def plot_ida(ida: pd.DataFrame, out: Path) -> None:
@@ -379,27 +378,42 @@ def _fit_lognormal_probability(im_values: np.ndarray, event_counts: np.ndarray, 
     return median, max(logstd, 0.02)
 
 
+def _bool_series(values: pd.Series) -> pd.Series:
+    """把 CSV 中可能出现的布尔字符串统一转换为布尔序列。"""
+
+    if values.dtype == bool:
+        return values
+    return values.astype(str).str.strip().str.lower().isin({"true", "1", "yes"})
+
+
+def _current_ida_rows_for_fragility(config: StudyConfig, ida: pd.DataFrame, system: str) -> pd.DataFrame:
+    """筛选当前配置对应的 IDA 行，避免用旧模型或旧分析步长拟合倒塌概率。"""
+
+    system_ida = ida[ida["system"].astype(str) == system].copy()
+    if system_ida.empty:
+        return system_ida
+    if "ida_edp_schema" in system_ida.columns:
+        system_ida = system_ida[
+            system_ida["ida_edp_schema"].astype(str).isin(compatible_ida_schemas(config, system))
+        ]
+    expected_delta_t = _ida_analysis_delta_t_signature(config.ida_analysis_delta_t)
+    if "ida_analysis_delta_t" in system_ida.columns:
+        actual_delta_t = system_ida["ida_analysis_delta_t"].map(
+            lambda value: expected_delta_t
+            if pd.isna(value) and expected_delta_t == "AsInRecord"
+            else _ida_analysis_delta_t_signature(value)
+        )
+        system_ida = system_ida[actual_delta_t == expected_delta_t]
+    elif expected_delta_t != "AsInRecord":
+        system_ida = system_ida.iloc[0:0]
+    return system_ida
+
+
 def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFrame:
-    """读取或基于 IDA 结果拟合倒塌易损性参数表。"""
+    """始终基于当前 IDA 结果重新拟合倒塌易损性参数表。"""
 
     path = project_root() / "results" / "collapse_fragility_params.csv"
     required = {"system", "median_g", "logstd", "source_ida_schema"}
-    if path.exists():
-        try:
-            params = pd.read_csv(path)
-            if required.issubset(params.columns) and set(config.systems).issubset(set(params["system"])):
-                schema_by_system = {
-                    row.system: str(row.source_ida_schema)
-                    for row in params.itertuples(index=False)
-                }
-                current = {
-                    system: compatible_ida_schemas(config, system)
-                    for system in config.systems
-                }
-                if all(schema_by_system.get(system) in schemas for system, schemas in current.items()):
-                    return params
-        except Exception:
-            pass
 
     ida_path = project_root() / "results" / "ida_results.csv"
     if not ida_path.exists():
@@ -407,35 +421,46 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
 
     ida = pd.read_csv(ida_path)
     rows = []
-    fit_root = project_root() / "tmp" / "fragility_fit"
-    fit_root.mkdir(parents=True, exist_ok=True)
     for system in config.systems:
-        system_ida = ida[ida["system"] == system]
+        system_ida = _current_ida_rows_for_fragility(config, ida, system)
         if system_ida.empty:
             continue
-        system_csv = fit_root / f"{system}_ida_results.csv"
-        system_ida.to_csv(system_csv, index=False, encoding="utf-8-sig")
-        try:
-            fit = Collapse.CollapseAnalysis(
-                system_csv,
-                collapse_drift_limit=config.loss.collapse_drift_ratio,
-            ).fit_collapse_fragility(fig_path=None)
-            rows.append(
-                {
-                    "system": system,
-                    "median_g": float(fit["median"]),
-                    "logstd": float(fit["logstd"]),
-                    "drift_limit": config.loss.collapse_drift_ratio,
-                    "source_ida_schema": angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config),
-                }
-            )
-        except Exception:
+        if "collapse" in system_ida.columns:
+            collapse_events = _bool_series(system_ida["collapse"])
+        else:
+            success = _bool_series(system_ida["success"]) if "success" in system_ida.columns else pd.Series(False, index=system_ida.index)
+            collapse_events = (~success) | (system_ida["max_pid"].astype(float) >= config.loss.collapse_drift_ratio)
+        grouped = pd.DataFrame(
+            {
+                "IM_g": system_ida["IM_g"].astype(float),
+                "collapse": collapse_events.astype(int),
+            }
+        ).groupby("IM_g").agg(event_count=("collapse", "sum"), sample_count=("collapse", "size"))
+        fit = _fit_lognormal_probability(
+            grouped.index.to_numpy(dtype=float),
+            grouped["event_count"].to_numpy(dtype=float),
+            grouped["sample_count"].to_numpy(dtype=float),
+        )
+        if fit is None:
             continue
+        source_schema = ";".join(sorted(system_ida["ida_edp_schema"].dropna().astype(str).unique()))
+        rows.append(
+            {
+                "system": system,
+                "median_g": fit[0],
+                "logstd": fit[1],
+                "drift_limit": config.loss.collapse_drift_ratio,
+                "source_ida_schema": source_schema or (angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config)),
+                "source_ida_delta_t": _ida_analysis_delta_t_signature(config.ida_analysis_delta_t),
+            }
+        )
 
     params = pd.DataFrame(rows)
     if not params.empty:
         path.parent.mkdir(parents=True, exist_ok=True)
         params.to_csv(path, index=False, encoding="utf-8-sig")
+    elif path.exists():
+        path.unlink()
     return params
 
 

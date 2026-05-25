@@ -34,4 +34,4 @@ def main(force_recompute_ida: bool = False, force_recompute_loss: bool = False) 
 
 
 if __name__ == "__main__":
-    main(force_recompute_loss = TRUE)
+    main()

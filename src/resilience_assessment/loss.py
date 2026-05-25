@@ -60,6 +60,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
 
     payload = {
         "model_variant": config.model_variant,
+        "ida_analysis_delta_t": config.ida_analysis_delta_t,
         "building": {
             "occupancy": config.building.occupancy,
             "story_area_m2": config.building.story_area_m2,

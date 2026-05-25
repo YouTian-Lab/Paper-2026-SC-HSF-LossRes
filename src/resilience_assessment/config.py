@@ -149,7 +149,7 @@ def _parse_ida_analysis_delta_t(value: object) -> float | str:
     """
 
     if value is None:
-        return 0.2
+        return "AsInRecord"
     if isinstance(value, str):
         text = value.strip()
         if text.lower() == "asinrecord":
@@ -224,7 +224,7 @@ def load_config(path: Path) -> StudyConfig:
         ida_ground_motion_source=str(raw.get("ida_ground_motion_source", "project_sle")),
         ida_max_records=None if raw.get("ida_max_records") is None else int(raw.get("ida_max_records", 5)),
         ida_num_pool=int(raw.get("ida_num_pool", 8)),
-        ida_analysis_delta_t=_parse_ida_analysis_delta_t(raw.get("ida_analysis_delta_t", 0.2)),
+        ida_analysis_delta_t=_parse_ida_analysis_delta_t(raw.get("ida_analysis_delta_t", "AsInRecord")),
         ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
         building=BuildingConfig(**raw["building"]),
