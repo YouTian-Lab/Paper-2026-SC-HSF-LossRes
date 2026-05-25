@@ -22,7 +22,7 @@ from .components import (
     validate_standard_component_ids,
 )
 from .config import StudyConfig
-from .utils import project_root
+from .utils import installed_package_version, project_root
 
 M2_TO_FT2 = 10.7639104167
 LOSS_BREAKDOWN_COLUMNS = (
@@ -60,6 +60,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
 
     payload = {
         "model_variant": config.model_variant,
+        "mdofmodel_version": installed_package_version("MDOFModel"),
         "ida_analysis_delta_t": config.ida_analysis_delta_t,
         "building": {
             "occupancy": config.building.occupancy,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib import metadata
 import math
 from pathlib import Path
 
@@ -19,6 +20,18 @@ def ensure_project_dirs(root: Path) -> None:
 
     for dirname in ["data", "docs", "figures", "results", "tmp"]:
         (root / dirname).mkdir(parents=True, exist_ok=True)
+
+
+def installed_package_version(package_name: str) -> str:
+    """返回当前虚拟环境中指定 Python 包的版本号。
+
+    版本号会写入长耗时分析的缓存签名，避免升级第三方分析后端后误复用旧结果。
+    """
+
+    try:
+        return metadata.version(package_name)
+    except metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def safe_readtxt(path: Path) -> np.ndarray:

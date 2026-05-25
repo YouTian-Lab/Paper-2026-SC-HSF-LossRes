@@ -21,7 +21,7 @@ from scipy.stats import norm
 from .config import StudyConfig
 from .ida import _ida_analysis_delta_t_signature, angle_ida_schema, base_ida_schema, compatible_ida_schemas
 from .loss import component_repair_cost_contributions
-from .utils import project_root
+from .utils import installed_package_version, project_root
 
 
 CM_TO_INCH = 1.0 / 2.54
@@ -405,6 +405,12 @@ def _current_ida_rows_for_fragility(config: StudyConfig, ida: pd.DataFrame, syst
         )
         system_ida = system_ida[actual_delta_t == expected_delta_t]
     elif expected_delta_t != "AsInRecord":
+        system_ida = system_ida.iloc[0:0]
+    if "mdofmodel_version" in system_ida.columns:
+        system_ida = system_ida[
+            system_ida["mdofmodel_version"].astype(str) == installed_package_version("MDOFModel")
+        ]
+    else:
         system_ida = system_ida.iloc[0:0]
     return system_ida
 

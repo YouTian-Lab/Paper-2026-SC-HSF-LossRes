@@ -21,7 +21,7 @@ from .models import model_angle_mrf as model_angle_mrf_original
 from .models import model_mrf as model_mrf_original, model_mrf_imk
 from .models import opensees_common
 from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
-from .utils import project_root
+from .utils import installed_package_version, project_root
 
 
 G_FACTOR = 9800.0
@@ -88,6 +88,15 @@ def _row_matches_ida_analysis_delta_t(row: pd.Series, config: StudyConfig) -> bo
     except (TypeError, ValueError):
         actual = str(row.get("ida_analysis_delta_t")).strip()
     return actual == expected
+
+
+def _row_matches_mdofmodel_version(row: pd.Series) -> bool:
+    """判断既有 IDA 行是否由当前环境中的 MDOFModel 版本生成。"""
+
+    expected = installed_package_version("MDOFModel")
+    if "mdofmodel_version" not in row.index or pd.isna(row.get("mdofmodel_version")):
+        return False
+    return str(row.get("mdofmodel_version")).strip() == expected
 
 
 def _angle_rotation_positions(config: StudyConfig) -> tuple[tuple[str, int, int], ...]:
@@ -282,7 +291,7 @@ def _angle_edp_arrays(row: pd.Series, config: StudyConfig) -> dict[str, np.ndarr
 def _configure_angle_rotation_edp(wrapper: GeneralModelWrapper, config: StudyConfig) -> None:
     """给角钢框架的 MDOFModel wrapper 增加自定义转角 EDP。
 
-    MDOFModel 0.7.0 支持在 ``GeneralModelWrapper`` 上注册自定义 recorder 和
+    MDOFModel 0.8.0 支持在 ``GeneralModelWrapper`` 上注册自定义 recorder 和
     后处理函数；这里把 4 跨左右梁端零长度转动铰分别汇总为 ``PRA1`` 至
     ``PRA8``，每个 EDP 都包含 1--6 层的峰值绝对转角。
     """
@@ -628,6 +637,7 @@ def _normalize_mdof_ida(
         frame["max_ridr"] = frame["ResDrift"].map(_max_array_value)
         frame["max_pfa_g"] = frame["MaxAbsAccel"].map(_max_array_value) / G_FACTOR
         frame["source_backend"] = "MDOFModel.IDA_2D.IDAAnalysis"
+    frame["mdofmodel_version"] = installed_package_version("MDOFModel")
     frame["collapse"] = (~frame["success"]) | (frame["max_pid"] >= config.loss.collapse_drift_ratio)
     if system == "angle_mrf":
         edp_types = angle_rotation_edp_types(config)
@@ -681,6 +691,7 @@ def _ida_raw_checkpoint_path(
     schema = schema_override or (angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config))
     payload = {
         "backend": "MDOFModel.IDA_2D",
+        "mdofmodel_version": installed_package_version("MDOFModel"),
         "schema": schema,
         "system": system,
         "period_ref_s": round(float(period_ref_s), 6),
@@ -747,6 +758,8 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     if str(row.get("ida_edp_schema", "")) not in compatible_ida_schemas(config, system):
         return False
     if not _row_matches_ida_analysis_delta_t(row, config):
+        return False
+    if not _row_matches_mdofmodel_version(row):
         return False
     if system != "angle_mrf":
         return True
@@ -833,7 +846,7 @@ def run_ida(
 ) -> pd.DataFrame:
     """运行两个结构体系的 IDA 分析。
 
-    本函数参考 MDOFModel 0.7.0 的 ``IDA_2D`` 统一接口，用 ``GeneralModelWrapper`` 操纵既有
+    本函数参考 MDOFModel 0.8.0 的 ``IDA_2D`` 统一接口，用 ``GeneralModelWrapper`` 操纵既有
     OpenSeesPy 平面模型。每个 FEMA P-695 记录对会分别施加 X、Y 两个分量，IM 取两
     个分量在参考周期处谱加速度的几何平均值。断点续算由 MDOFModel 的
     ``Analyze(output_csv=..., restart=...)`` 直接负责，项目侧只做结果标准化。
