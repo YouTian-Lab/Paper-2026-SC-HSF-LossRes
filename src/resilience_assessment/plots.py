@@ -419,11 +419,11 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
     """始终基于当前 IDA 结果重新拟合倒塌易损性参数表。"""
 
     path = project_root() / "results" / "collapse_fragility_params.csv"
-    required = {"system", "median_g", "logstd", "source_ida_schema"}
+    columns = ["system", "median_g", "logstd", "drift_limit", "source_ida_schema", "source_ida_delta_t"]
 
     ida_path = project_root() / "results" / "ida_results.csv"
     if not ida_path.exists():
-        return pd.DataFrame(columns=list(required))
+        return pd.DataFrame(columns=columns)
 
     ida = pd.read_csv(ida_path)
     rows = []
@@ -461,7 +461,7 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
             }
         )
 
-    params = pd.DataFrame(rows)
+    params = pd.DataFrame(rows, columns=columns)
     if not params.empty:
         path.parent.mkdir(parents=True, exist_ok=True)
         params.to_csv(path, index=False, encoding="utf-8-sig")
@@ -473,6 +473,7 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
 def _fit_irreparable_fragility(loss: pd.DataFrame, out: Path) -> pd.DataFrame:
     """由损失样本中不可修复概率拟合对数正态 CDF 参数表。"""
 
+    columns = ["system", "median_g", "logstd", "source"]
     base = loss[loss["angle_cost_factor"] == 1.0]
     if "angle_time_factor" in base.columns:
         base = base[base["angle_time_factor"] == 1.0]
@@ -497,7 +498,7 @@ def _fit_irreparable_fragility(loss: pd.DataFrame, out: Path) -> pd.DataFrame:
                 "source": "loss_results.irreparable",
             }
         )
-    params = pd.DataFrame(rows)
+    params = pd.DataFrame(rows, columns=columns)
     if not params.empty:
         path = project_root() / "results" / "irreparable_fragility_params.csv"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -547,6 +548,9 @@ def _add_probability_cdf_curves(
                 linestyle="-",
                 zorder=5,
             )
+            legend_handles.append(
+                Line2D([0], [0], color=color, linewidth=1.0, linestyle="-", label=f"{_short_system_label(system)} collapse CDF")
+            )
         irreparable_row = irreparable_params[irreparable_params["system"] == system]
         if not irreparable_row.empty:
             median = float(irreparable_row.iloc[0]["median_g"])
@@ -559,12 +563,9 @@ def _add_probability_cdf_curves(
                 linestyle="--",
                 zorder=5,
             )
-        legend_handles.extend(
-            [
-                Line2D([0], [0], color=color, linewidth=1.0, linestyle="-", label=f"{_short_system_label(system)} collapse CDF"),
-                Line2D([0], [0], color=color, linewidth=1.0, linestyle="--", label=f"{_short_system_label(system)} irreparable CDF"),
-            ]
-        )
+            legend_handles.append(
+                Line2D([0], [0], color=color, linewidth=1.0, linestyle="--", label=f"{_short_system_label(system)} irreparable CDF")
+            )
     fig.canvas.draw_idle()
     return probability_ax, legend_handles
 
