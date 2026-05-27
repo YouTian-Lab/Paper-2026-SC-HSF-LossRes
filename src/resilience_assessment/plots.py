@@ -77,6 +77,7 @@ LEGACY_FIGURE_NAMES = {
     "resilience_index.pdf",
     "mean_annual_loss.pdf",
     "repair_cost_exceedance.pdf",
+    "5_cyclic_pushover_curve.pdf",
     "1_ida_curves.pdf",
     "2_ida_curves_mrf.pdf",
     "3_ida_curves_angle_mrf.pdf",
@@ -88,9 +89,24 @@ LEGACY_FIGURE_NAMES = {
     "11_repair_cost_exceedance.pdf",
     "12_mean_annual_loss.pdf",
     "13_resilience_index.pdf",
+    "6_ida_curves.pdf",
+    "7_ida_curves_mrf.pdf",
+    "8_ida_curves_angle_mrf.pdf",
+    "9_hazard_curve.pdf",
+    "10_mean_repair_cost.pdf",
+    "11_mean_repair_time.pdf",
+    "12_repair_cost_exceedance.pdf",
+    "13_mean_annual_loss.pdf",
+    "14_resilience_index.pdf",
+    "15_component_loss_contribution_SLE.pdf",
+    "16_component_loss_contribution_DBE.pdf",
+    "17_component_loss_contribution_MCE.pdf",
     "15_drift_profile_SLE.pdf",
     "15_drift_profile_DBE.pdf",
     "15_drift_profile_MCE.pdf",
+    "18_drift_profile_SLE.pdf",
+    "18_drift_profile_DBE.pdf",
+    "18_drift_profile_MCE.pdf",
 }
 
 
@@ -188,7 +204,7 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         path = out / name
         if path.exists():
             path.unlink()
-    for pattern in ("drift_profile_*.pdf", "14_drift_profile_*.pdf", "15_drift_profile_*.pdf"):
+    for pattern in ("drift_profile_*.pdf", "14_drift_profile_*.pdf", "15_drift_profile_*.pdf", "18_drift_profile_*.pdf"):
         for path in out.glob(pattern):
             path.unlink()
 
@@ -243,7 +259,7 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
         fig, ax = _subplots()
         ax.text(0.5, 0.5, "No IDA data", ha="center", va="center", transform=ax.transAxes)
         ax.set_axis_off()
-        _save(fig, out / "6_ida_curves.pdf")
+        _save(fig, out / "7_ida_curves.pdf")
         return
 
     fig, ax = _subplots()
@@ -251,14 +267,14 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
         _draw_ida_system(ax, group, system)
     _format_ida_axes(ax, ida)
     ax.legend(frameon=False)
-    _save(fig, out / "6_ida_curves.pdf")
+    _save(fig, out / "7_ida_curves.pdf")
 
     for system, group in ida.groupby("system"):
         fig, ax = _subplots()
         _draw_ida_system(ax, group, system, show_label=False)
         _format_ida_axes(ax, group)
         ax.set_title(_system_label(system))
-        order = {"mrf": 7, "angle_mrf": 8}.get(system, 8)
+        order = {"mrf": 8, "angle_mrf": 9}.get(system, 9)
         _save(fig, out / f"{order}_ida_curves_{system}.pdf")
 
 
@@ -277,7 +293,7 @@ def plot_hazard(out: Path) -> None:
     ax.scatter(anchors["sa_g"], anchors["annual_frequency"], color=BASE_COLORS["gold"], s=18, zorder=3)
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
     ax.set_ylabel("Annual frequency of exceedance")
-    _save(fig, out / "9_hazard_curve.pdf")
+    _save(fig, out / "10_hazard_curve.pdf")
 
 
 def _bar_axis_position(sa: float, im_values: list[float]) -> float:
@@ -688,8 +704,8 @@ def _plot_component_loss_contributions(
     if not targets:
         return
 
-    order = {"SLE": 15, "DBE": 16, "MCE": 17}
-    for index, target in enumerate(targets, start=15):
+    order = {"SLE": 16, "DBE": 17, "MCE": 18}
+    for index, target in enumerate(targets, start=16):
         level = str(target["level"])
         selected_im = float(target["selected_im_g"])
         return_period = int(target["return_period_year"])
@@ -774,7 +790,7 @@ def _plot_mean_repair_time(
     fig.subplots_adjust(bottom=0.22, right=0.68)
     _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
     _external_legend(ax, component_handles + system_handles + probability_handles)
-    _save(fig, out / "11_mean_repair_time.pdf", tight_layout=False, bbox_inches="tight")
+    _save(fig, out / "12_mean_repair_time.pdf", tight_layout=False, bbox_inches="tight")
 
 
 def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
@@ -826,7 +842,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         fig.subplots_adjust(bottom=0.22, right=0.68)
         _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
         _external_legend(ax, component_handles + system_handles + probability_handles)
-        _save(fig, out / "10_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
+        _save(fig, out / "11_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
         _plot_mean_repair_time(config, base, systems, im_values, out)
         _plot_component_loss_contributions(config, systems, im_values, out)
 
@@ -847,7 +863,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         ax.set_ylabel("Resilience index")
         ax.set_ylim(0.0, 1.02)
         ax.legend(frameon=False)
-        _save(fig, out / "14_resilience_index.pdf")
+        _save(fig, out / "15_resilience_index.pdf")
 
 
 def plot_risk(out: Path) -> None:
@@ -866,7 +882,7 @@ def plot_risk(out: Path) -> None:
             colors = [_system_color(system) for system in base["system"]]
             ax.bar([_system_label(system) for system in base["system"]], base["mean_annual_loss_usd"] / 1000.0, color=colors)
             ax.set_ylabel("Mean annual loss (kUSD)")
-            _save(fig, out / "13_mean_annual_loss.pdf")
+            _save(fig, out / "14_mean_annual_loss.pdf")
     if exc_path.exists():
         exc = pd.read_csv(exc_path)
         base = exc[exc["angle_cost_factor"] == 1.0]
@@ -885,7 +901,7 @@ def plot_risk(out: Path) -> None:
             ax.set_xlabel("Repair cost threshold (kUSD)")
             ax.set_ylabel("Annual frequency of exceedance")
             ax.legend(frameon=False)
-            _save(fig, out / "12_repair_cost_exceedance.pdf")
+            _save(fig, out / "13_repair_cost_exceedance.pdf")
 
 
 def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) -> None:
@@ -905,7 +921,7 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
         ax.set_ylabel("Story")
         ax.set_yticks(range(1, config.num_stories + 1))
         ax.legend(frameon=False)
-        _save(fig, out / f"18_drift_profile_{level}.pdf")
+        _save(fig, out / f"19_drift_profile_{level}.pdf")
 
 
 def create_design_level_figures(config: StudyConfig) -> None:

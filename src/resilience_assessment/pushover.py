@@ -19,9 +19,19 @@ import pandas as pd
 
 from .config import StudyConfig
 from .ida import create_general_model_wrapper
+from .models.imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters
+from .models.opensees_common import (
+    ES,
+    FY,
+    X_COORDS,
+    beam_dimensions_for_story,
+    create_hybrid_hinge,
+    get_beam_properties,
+)
 from .plots import (
     BASE_COLORS,
     DEFAULT_FIGURE_SIZE_IN,
+    WIDE_FIGURE_SIZE_IN,
     _darken,
     _lighten,
     _save,
@@ -31,6 +41,10 @@ from .plots import (
     _system_label,
 )
 from .utils import project_root
+
+
+HINGE_HYSTERESIS_STORY = 1
+HINGE_HYSTERESIS_BAY = 2
 
 
 def _figure_from_general_model_wrapper(path: Path) -> None:
@@ -98,8 +112,200 @@ def run_model_plot_stage(config: StudyConfig) -> None:
 
     out = project_root() / "figures"
     out.mkdir(parents=True, exist_ok=True)
+    _remove_old_model_stage_figures(out)
     for system in config.systems:
         _plot_model_and_mode(config, system, out)
+    plot_hinge_hysteresis_curve(config, out)
+
+
+def _remove_old_model_stage_figures(out: Path) -> None:
+    """清理旧编号的模型展示图，避免 figures 中保留过期 PDF。"""
+
+    for name in ("5_cyclic_pushover_curve.pdf",):
+        path = out / name
+        if path.exists():
+            path.unlink()
+
+
+def _hinge_rotation_protocol() -> np.ndarray:
+    """生成用于节点本构展示的多圈转角加载协议。
+
+    加载幅值覆盖角钢损失模型中的主要限值区间，并在每一级幅值下重复两圈，
+    以便展示节点模型在反复加载下的滞回耗能特征。
+    """
+
+    peak_rotations = (0.003, 0.006, 0.009, 0.015, 0.025, 0.035)
+    cycles_per_peak = 2
+    points_per_branch = 12
+    targets = [0.0]
+    for amplitude in peak_rotations:
+        for _ in range(cycles_per_peak):
+            targets.extend([amplitude, -amplitude, amplitude, 0.0])
+
+    rotations: list[float] = [0.0]
+    for start, end in zip(targets[:-1], targets[1:]):
+        branch = np.linspace(start, end, points_per_branch + 1, endpoint=True)[1:]
+        rotations.extend(float(value) for value in branch)
+    return np.asarray(rotations, dtype=float)
+
+
+def _setup_single_rotational_spring() -> None:
+    """建立单自由度零长度转动弹簧试件。"""
+
+    ops.wipe()
+    ops.model("basic", "-ndm", 2, "-ndf", 3)
+    ops.node(1, 0.0, 0.0)
+    ops.node(2, 0.0, 0.0)
+    ops.fix(1, 1, 1, 1)
+    ops.fix(2, 1, 1, 0)
+
+
+def _configure_single_spring_analysis() -> None:
+    """配置零长度转动弹簧的位移控制静力分析。"""
+
+    ops.timeSeries("Linear", 1)
+    ops.pattern("Plain", 1, 1)
+    ops.load(2, 0.0, 0.0, 1.0)
+    ops.constraints("Plain")
+    ops.numberer("Plain")
+    ops.system("BandGeneral")
+    ops.test("NormDispIncr", 1.0e-8, 100)
+    ops.algorithm("Newton")
+
+
+def _analyze_rotation_step(delta_rotation: float) -> int:
+    """执行一个转角增量步，并在普通 Newton 失败时切换线搜索算法。"""
+
+    ops.integrator("DisplacementControl", 2, 3, float(delta_rotation))
+    ok = ops.analyze(1)
+    if ok == 0:
+        return 0
+    ops.algorithm("NewtonLineSearch")
+    ok = ops.analyze(1)
+    ops.algorithm("Newton")
+    return int(ok)
+
+
+def _run_single_spring_protocol(define_spring) -> pd.DataFrame:
+    """对给定零长度弹簧材料执行多圈转角加载并返回弯矩-转角响应。"""
+
+    _setup_single_rotational_spring()
+    define_spring(mat_tag=1, element_tag=1, node_i=1, node_j=2)
+    _configure_single_spring_analysis()
+    rotations = _hinge_rotation_protocol()
+    response = [{"rotation_rad": 0.0, "moment_kn_m": 0.0}]
+    current_rotation = 0.0
+    try:
+        first_analysis_step = True
+        for target_rotation in rotations[1:]:
+            delta_rotation = float(target_rotation - current_rotation)
+            if first_analysis_step:
+                ops.integrator("DisplacementControl", 2, 3, delta_rotation)
+                ops.analysis("Static")
+                first_analysis_step = False
+            ok = _analyze_rotation_step(delta_rotation)
+            if ok != 0:
+                raise RuntimeError(f"零长度转动弹簧循环加载不收敛，目标转角 {target_rotation:.5f} rad。")
+
+            current_rotation = float(ops.nodeDisp(2, 3))
+            # zeroLength 单元自由端第 3 自由度力即为弹簧弯矩；N-mm 换算为 kN-m。
+            moment_kn_m = float(ops.eleForce(1)[5]) / 1.0e6
+            response.append({"rotation_rad": current_rotation, "moment_kn_m": moment_kn_m})
+    finally:
+        ops.wipe()
+    return pd.DataFrame(response)
+
+
+def _representative_imk_hysteresis() -> pd.DataFrame:
+    """计算普通 MRF 代表性梁端 IMK 节点的多圈滞回响应。"""
+
+    story = HINGE_HYSTERESIS_STORY
+    bay = HINGE_HYSTERESIS_BAY
+    d, bf, tf, tw = beam_dimensions_for_story(story)
+    imk_params = generate_steel_w_imk_parameters(
+        d=d,
+        bf=bf,
+        tf=tf,
+        tw=tw,
+        yield_stress_mpa=FY,
+        element_length_mm=X_COORDS[bay] - X_COORDS[bay - 1],
+        section_name=f"WBeamS{story}B{bay}",
+        warn=False,
+    )
+
+    def define_spring(mat_tag: int, element_tag: int, node_i: int, node_j: int) -> None:
+        """在单自由度试件中定义 IMKBilin 零长度转动弹簧。"""
+
+        build_imk_zero_length_hinge(
+            mat_tag=mat_tag,
+            element_tag=element_tag,
+            node_i=node_i,
+            node_j=node_j,
+            imk_params=imk_params,
+        )
+
+    response = _run_single_spring_protocol(define_spring)
+    response["model"] = "IMK beam hinge"
+    return response
+
+
+def _representative_angle_hysteresis() -> pd.DataFrame:
+    """计算 Angle-MRF 代表性可更换角钢节点的多圈滞回响应。"""
+
+    story = HINGE_HYSTERESIS_STORY
+    bay = HINGE_HYSTERESIS_BAY
+    d, bf, tf, tw = beam_dimensions_for_story(story)
+    ix, my_beam = get_beam_properties(d, bf, tf, tw)
+    span = X_COORDS[bay] - X_COORDS[bay - 1]
+    k_theta = 10.0 * ES * ix / span
+    angle_yield_moment = 0.5 * my_beam
+
+    def define_spring(mat_tag: int, element_tag: int, node_i: int, node_j: int) -> None:
+        """在单自由度试件中定义角钢混合零长度转动弹簧。"""
+
+        create_hybrid_hinge(mat_tag, angle_yield_moment, k_theta)
+        ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
+
+    response = _run_single_spring_protocol(define_spring)
+    response["model"] = "Replaceable-angle hinge"
+    return response
+
+
+def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
+    """绘制 IMK 节点与角钢节点的多圈弯矩-转角滞回曲线。"""
+
+    frames: list[pd.DataFrame] = []
+    if "mrf" in config.systems:
+        frames.append(_representative_imk_hysteresis())
+    if "angle_mrf" in config.systems:
+        frames.append(_representative_angle_hysteresis())
+    hysteresis = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if hysteresis.empty:
+        return hysteresis
+
+    result_path = project_root() / "results" / "hinge_hysteresis_results.csv"
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    hysteresis.to_csv(result_path, index=False)
+
+    _style()
+    fig, axes = plt.subplots(1, len(frames), figsize=WIDE_FIGURE_SIZE_IN, sharey=True)
+    if len(frames) == 1:
+        axes = np.asarray([axes])
+    model_colors = {
+        "IMK beam hinge": _system_color("mrf"),
+        "Replaceable-angle hinge": _system_color("angle_mrf"),
+    }
+    for ax, (_, group) in zip(axes, hysteresis.groupby("model", sort=False)):
+        model = str(group["model"].iloc[0])
+        color = model_colors.get(model, BASE_COLORS["green"])
+        ax.plot(group["rotation_rad"], group["moment_kn_m"], color=color, linewidth=0.9)
+        ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
+        ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
+        ax.set_title(model)
+        ax.set_xlabel("Rotation (rad)")
+    axes[0].set_ylabel("Moment (kN-m)")
+    _save(fig, out / "5_hinge_hysteresis_moment_rotation.pdf")
+    return hysteresis
 
 
 def _fallback_base_shear(wrapper, roof_disp: np.ndarray, config: StudyConfig) -> np.ndarray:
@@ -159,6 +365,9 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
 
     if pushover.empty:
         return
+    old_path = out / "5_cyclic_pushover_curve.pdf"
+    if old_path.exists():
+        old_path.unlink()
     _style()
     fig, ax = _subplots()
     for system, group in pushover.groupby("system"):
@@ -176,7 +385,7 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
     ax.set_xlabel("Roof displacement (mm)")
     ax.set_ylabel("Base shear (kN)")
     ax.legend(frameon=False)
-    _save(fig, out / "5_cyclic_pushover_curve.pdf")
+    _save(fig, out / "6_cyclic_pushover_curve.pdf")
 
 
 def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:
