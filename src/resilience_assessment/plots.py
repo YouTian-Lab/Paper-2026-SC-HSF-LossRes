@@ -101,12 +101,26 @@ LEGACY_FIGURE_NAMES = {
     "15_component_loss_contribution_SLE.pdf",
     "16_component_loss_contribution_DBE.pdf",
     "17_component_loss_contribution_MCE.pdf",
+    "14_mean_annual_loss.pdf",
+    "15_resilience_index.pdf",
+    "16_component_loss_contribution_SLE.pdf",
+    "17_component_loss_contribution_DBE.pdf",
+    "18_component_loss_contribution_MCE.pdf",
     "15_drift_profile_SLE.pdf",
     "15_drift_profile_DBE.pdf",
     "15_drift_profile_MCE.pdf",
     "18_drift_profile_SLE.pdf",
     "18_drift_profile_DBE.pdf",
     "18_drift_profile_MCE.pdf",
+    "19_drift_profile_SLE.pdf",
+    "19_drift_profile_DBE.pdf",
+    "19_drift_profile_MCE.pdf",
+    "20_drift_profile_SLE.pdf",
+    "20_drift_profile_DBE.pdf",
+    "20_drift_profile_MCE.pdf",
+    "22_drift_profile_SLE.pdf",
+    "22_drift_profile_DBE.pdf",
+    "22_drift_profile_MCE.pdf",
 }
 
 
@@ -204,7 +218,15 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         path = out / name
         if path.exists():
             path.unlink()
-    for pattern in ("drift_profile_*.pdf", "14_drift_profile_*.pdf", "15_drift_profile_*.pdf", "18_drift_profile_*.pdf"):
+    for pattern in (
+        "drift_profile_*.pdf",
+        "14_drift_profile_*.pdf",
+        "15_drift_profile_*.pdf",
+        "18_drift_profile_*.pdf",
+        "19_drift_profile_*.pdf",
+        "20_drift_profile_*.pdf",
+        "22_drift_profile_*.pdf",
+    ):
         for path in out.glob(pattern):
             path.unlink()
 
@@ -278,6 +300,51 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
         _save(fig, out / f"{order}_ida_curves_{system}.pdf")
 
 
+def _positive_annual_frequencies(frame: pd.DataFrame) -> np.ndarray:
+    """提取结果表中的正年超越频率，用于统一纵轴范围。"""
+
+    if frame.empty or "annual_frequency" not in frame.columns:
+        return np.array([], dtype=float)
+    values = frame["annual_frequency"].astype(float).to_numpy()
+    return values[np.isfinite(values) & (values > 0.0)]
+
+
+def _shared_annual_frequency_limits() -> tuple[float, float]:
+    """返回危险性曲线和风险超越曲线共用的年超越频率纵轴范围。"""
+
+    root = project_root()
+    values: list[np.ndarray] = []
+    for name in (
+        "hazard_curve.csv",
+        "risk_repair_cost_exceedance.csv",
+        "risk_repair_time_exceedance.csv",
+    ):
+        path = root / "results" / name
+        if not path.exists():
+            continue
+        try:
+            values.append(_positive_annual_frequencies(pd.read_csv(path)))
+        except Exception:
+            continue
+    positive = np.concatenate(values) if values else np.array([], dtype=float)
+    if positive.size == 0:
+        return 1.0e-5, 1.0e-1
+    lower = 10.0 ** np.floor(np.log10(float(np.min(positive))))
+    upper = 10.0 ** np.ceil(np.log10(float(np.max(positive))))
+    if lower >= upper:
+        lower /= 10.0
+        upper *= 10.0
+    return float(lower), float(upper)
+
+
+def _format_annual_frequency_axis(ax: plt.Axes) -> None:
+    """把年超越频率纵轴设为统一的对数范围。"""
+
+    ax.set_yscale("log")
+    ax.set_ylim(*_shared_annual_frequency_limits())
+    ax.set_ylabel("Annual frequency of exceedance")
+
+
 def plot_hazard(out: Path) -> None:
     """绘制地震危险性曲线。"""
 
@@ -292,7 +359,7 @@ def plot_hazard(out: Path) -> None:
     ax.loglog(curve["sa_g"], curve["annual_frequency"], color=_darken(BASE_COLORS["green"], 0.50), linewidth=1.2)
     ax.scatter(anchors["sa_g"], anchors["annual_frequency"], color=BASE_COLORS["gold"], s=18, zorder=3)
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
-    ax.set_ylabel("Annual frequency of exceedance")
+    _format_annual_frequency_axis(ax)
     _save(fig, out / "10_hazard_curve.pdf")
 
 
@@ -646,6 +713,205 @@ def _design_level_targets(config: StudyConfig, im_values: list[float]) -> list[d
     return targets
 
 
+def _representative_design_level_targets(
+    config: StudyConfig,
+    im_values: list[float],
+    high_level_count: int = 3,
+) -> list[dict[str, float | str]]:
+    """选择设计烈度和若干更高烈度，避免曲线过于拥挤。"""
+
+    targets = _design_level_targets(config, im_values)
+    im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
+    if im_array.size == 0:
+        return targets
+
+    selected_ims = {round(float(target["selected_im_g"]), 8) for target in targets}
+    reference_im = max(selected_ims) if selected_ims else float(im_array[min(len(im_array) // 2, len(im_array) - 1)])
+    high_candidates = im_array[im_array > reference_im + 1.0e-8]
+    if high_candidates.size and high_level_count > 0:
+        positions = np.linspace(0, high_candidates.size - 1, high_level_count + 1)[1:].round().astype(int)
+        for position in positions:
+            selected_im = float(high_candidates[int(position)])
+            key = round(selected_im, 8)
+            if key in selected_ims:
+                continue
+            selected_ims.add(key)
+            targets.append(
+                {
+                    "level": f"IM {selected_im:.2f} g",
+                    "target_sa_g": selected_im,
+                    "selected_im_g": selected_im,
+                    "return_period_year": 0,
+                }
+            )
+    return targets
+
+
+def _target_label(target: dict[str, float | str]) -> str:
+    """生成代表烈度曲线的英文图例标签。"""
+
+    level = str(target["level"])
+    selected_im = float(target["selected_im_g"])
+    if level.startswith("IM "):
+        return f"IM = {selected_im:.2f} g"
+    return f"{level}, IM = {selected_im:.2f} g"
+
+
+def _representative_target_colors(count: int) -> list[str]:
+    """为代表烈度曲线生成稳定且可区分的颜色。"""
+
+    colors = [
+        BASE_COLORS["gold"],
+        BASE_COLORS["blue"],
+        BASE_COLORS["green"],
+        BASE_COLORS["rose"],
+        _darken(BASE_COLORS["gold"], 0.35),
+        _darken(BASE_COLORS["blue"], 0.35),
+        _darken(BASE_COLORS["green"], 0.35),
+    ]
+    return [colors[index % len(colors)] for index in range(count)]
+
+
+def _empirical_cdf(values: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """把一组损失样本转换为经验 CDF 曲线坐标。"""
+
+    clean = values.astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    if clean.size == 0:
+        return np.array([], dtype=float), np.array([], dtype=float)
+    x = np.sort(clean)
+    y = np.arange(1, len(x) + 1, dtype=float) / float(len(x))
+    return x, y
+
+
+def _plot_loss_cdf_axis(
+    ax: plt.Axes,
+    system_loss: pd.DataFrame,
+    targets: list[dict[str, float | str]],
+    value_column: str,
+    value_scale: float,
+    xlabel: str,
+) -> None:
+    """在单个坐标轴上绘制一个结构体系的费用或时间 CDF。"""
+
+    colors = _representative_target_colors(len(targets))
+    for target, color in zip(targets, colors):
+        selected_im = float(target["selected_im_g"])
+        group = system_loss[np.isclose(system_loss["IM_g"].astype(float), selected_im)]
+        x, y = _empirical_cdf(group[value_column] / value_scale)
+        if x.size == 0:
+            continue
+        ax.plot(x, y, color=color, linewidth=1.0, label=_target_label(target))
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Cumulative probability")
+    ax.set_ylim(0.0, 1.02)
+    ax.set_xlim(left=0.0)
+    ax.legend(frameon=False, fontsize=6.5, handlelength=1.4, labelspacing=0.18)
+
+
+def _plot_repair_cdf_by_system(
+    config: StudyConfig,
+    base: pd.DataFrame,
+    systems: list[str],
+    im_values: list[float],
+    out: Path,
+) -> None:
+    """分别为两个结构体系绘制代表性烈度下的维修费用和维修时间 CDF。"""
+
+    required = {"system", "IM_g", "repair_cost_total_usd", "repair_time_days"}
+    if base.empty or not required.issubset(base.columns):
+        return
+    targets = _representative_design_level_targets(config, im_values)
+    if not targets:
+        return
+
+    order = {"mrf": 20, "angle_mrf": 21}
+    for system in systems:
+        system_loss = base[base["system"].astype(str) == system].copy()
+        if system_loss.empty:
+            continue
+        fig, axes = plt.subplots(1, 2, figsize=WIDE_FIGURE_SIZE_IN, sharey=True)
+        _plot_loss_cdf_axis(
+            axes[0],
+            system_loss,
+            targets,
+            "repair_cost_total_usd",
+            1000.0,
+            "Repair cost (kUSD)",
+        )
+        _plot_loss_cdf_axis(
+            axes[1],
+            system_loss,
+            targets,
+            "repair_time_days",
+            1.0,
+            "Repair time (days)",
+        )
+        axes[1].set_ylabel("")
+        fig.suptitle(_system_label(system), fontsize=DEFAULT_FONT_SIZE_PT)
+        fig.subplots_adjust(left=0.09, right=0.98, bottom=0.17, top=0.86, wspace=0.16)
+        _save(
+            fig,
+            out / f"{order.get(system, 21)}_repair_cost_time_cdf_{system}.pdf",
+            tight_layout=False,
+        )
+
+
+def _recovery_fraction_curve(recovery_time_days: pd.Series, days: np.ndarray) -> np.ndarray:
+    """按样本恢复时间计算震后各时刻的完全恢复比例。"""
+
+    recovery = recovery_time_days.astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+    if recovery.size == 0:
+        return np.zeros_like(days, dtype=float)
+    return np.asarray([(recovery <= day).mean() for day in days], dtype=float)
+
+
+def _plot_recovery_fraction_by_system(
+    config: StudyConfig,
+    base: pd.DataFrame,
+    systems: list[str],
+    im_values: list[float],
+    out: Path,
+) -> None:
+    """分别为两个结构体系绘制代表性烈度下的功能完全恢复比例曲线。"""
+
+    required = {"system", "IM_g", "recovery_time_days"}
+    if base.empty or not required.issubset(base.columns):
+        return
+    targets = _representative_design_level_targets(config, im_values)
+    if not targets:
+        return
+
+    horizon_days = int(max(365.0, float(config.building.replacement_time_days)))
+    days = np.linspace(0.0, float(horizon_days), 241)
+    colors = _representative_target_colors(len(targets))
+    order = {"mrf": 22, "angle_mrf": 23}
+    for system in systems:
+        system_loss = base[base["system"].astype(str) == system].copy()
+        if system_loss.empty:
+            continue
+        _style()
+        fig, ax = _subplots()
+        for target, color in zip(targets, colors):
+            selected_im = float(target["selected_im_g"])
+            group = system_loss[np.isclose(system_loss["IM_g"].astype(float), selected_im)]
+            if group.empty:
+                continue
+            ax.plot(
+                days,
+                _recovery_fraction_curve(group["recovery_time_days"], days),
+                color=color,
+                linewidth=1.1,
+                label=_target_label(target),
+            )
+        ax.set_title(_system_label(system))
+        ax.set_xlabel("Post-earthquake time (days)")
+        ax.set_ylabel("Recovery fraction")
+        ax.set_xlim(0.0, float(horizon_days))
+        ax.set_ylim(0.0, 1.02)
+        ax.legend(frameon=False, fontsize=6.5, handlelength=1.4, labelspacing=0.18)
+        _save(fig, out / f"{order.get(system, 23)}_recovery_fraction_{system}.pdf")
+
+
 def _plot_component_contribution_axis(
     ax: plt.Axes,
     contribution: pd.DataFrame,
@@ -704,8 +970,8 @@ def _plot_component_loss_contributions(
     if not targets:
         return
 
-    order = {"SLE": 16, "DBE": 17, "MCE": 18}
-    for index, target in enumerate(targets, start=16):
+    order = {"SLE": 17, "DBE": 18, "MCE": 19}
+    for index, target in enumerate(targets, start=17):
         level = str(target["level"])
         selected_im = float(target["selected_im_g"])
         return_period = int(target["return_period_year"])
@@ -844,6 +1110,8 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         _external_legend(ax, component_handles + system_handles + probability_handles)
         _save(fig, out / "11_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
         _plot_mean_repair_time(config, base, systems, im_values, out)
+        _plot_repair_cdf_by_system(config, base, systems, im_values, out)
+        _plot_recovery_fraction_by_system(config, base, systems, im_values, out)
         _plot_component_loss_contributions(config, systems, im_values, out)
 
     if not resilience.empty:
@@ -863,14 +1131,53 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         ax.set_ylabel("Resilience index")
         ax.set_ylim(0.0, 1.02)
         ax.legend(frameon=False)
-        _save(fig, out / "15_resilience_index.pdf")
+        _save(fig, out / "16_resilience_index.pdf")
+
+
+def _plot_risk_exceedance(
+    frame: pd.DataFrame,
+    threshold_column: str,
+    threshold_scale: float,
+    xlabel: str,
+    output_path: Path,
+) -> None:
+    """绘制维修费用或维修时间的年均超越次数曲线。"""
+
+    required = {"system", threshold_column, "annual_frequency"}
+    if frame.empty or not required.issubset(frame.columns):
+        return
+    base = frame[frame["angle_cost_factor"] == 1.0]
+    if "angle_time_factor" in base.columns:
+        base = base[base["angle_time_factor"] == 1.0]
+    if base.empty:
+        return
+
+    _style()
+    fig, ax = _subplots()
+    for system, group in base.groupby("system"):
+        group = group.sort_values(threshold_column)
+        positive = group[group["annual_frequency"].astype(float) > 0.0]
+        if positive.empty:
+            continue
+        ax.plot(
+            positive[threshold_column].astype(float) / threshold_scale,
+            positive["annual_frequency"].astype(float),
+            color=_system_color(system),
+            linewidth=1.1,
+            label=_system_label(system),
+        )
+    ax.set_xlabel(xlabel)
+    _format_annual_frequency_axis(ax)
+    ax.legend(frameon=False)
+    _save(fig, output_path)
 
 
 def plot_risk(out: Path) -> None:
-    """绘制年均损失和修复费用年超越频率图。"""
+    """绘制年均损失、维修费用和维修时间年超越频率图。"""
 
     risk_path = project_root() / "results" / "risk_summary.csv"
-    exc_path = project_root() / "results" / "risk_repair_cost_exceedance.csv"
+    cost_exc_path = project_root() / "results" / "risk_repair_cost_exceedance.csv"
+    time_exc_path = project_root() / "results" / "risk_repair_time_exceedance.csv"
     if risk_path.exists():
         risk = pd.read_csv(risk_path)
         base = risk[risk["angle_cost_factor"] == 1.0]
@@ -882,26 +1189,23 @@ def plot_risk(out: Path) -> None:
             colors = [_system_color(system) for system in base["system"]]
             ax.bar([_system_label(system) for system in base["system"]], base["mean_annual_loss_usd"] / 1000.0, color=colors)
             ax.set_ylabel("Mean annual loss (kUSD)")
-            _save(fig, out / "14_mean_annual_loss.pdf")
-    if exc_path.exists():
-        exc = pd.read_csv(exc_path)
-        base = exc[exc["angle_cost_factor"] == 1.0]
-        if "angle_time_factor" in base.columns:
-            base = base[base["angle_time_factor"] == 1.0]
-        if not base.empty:
-            _style()
-            fig, ax = _subplots()
-            for system, group in base.groupby("system"):
-                ax.semilogy(
-                    group["repair_cost_threshold_usd"] / 1000.0,
-                    group["annual_frequency"],
-                    color=_system_color(system),
-                    label=_system_label(system),
-                )
-            ax.set_xlabel("Repair cost threshold (kUSD)")
-            ax.set_ylabel("Annual frequency of exceedance")
-            ax.legend(frameon=False)
-            _save(fig, out / "13_repair_cost_exceedance.pdf")
+            _save(fig, out / "15_mean_annual_loss.pdf")
+    if cost_exc_path.exists():
+        _plot_risk_exceedance(
+            pd.read_csv(cost_exc_path),
+            "repair_cost_threshold_usd",
+            1000.0,
+            "Repair cost threshold (kUSD)",
+            out / "13_repair_cost_exceedance.pdf",
+        )
+    if time_exc_path.exists():
+        _plot_risk_exceedance(
+            pd.read_csv(time_exc_path),
+            "repair_time_threshold_days",
+            1.0,
+            "Repair time threshold (days)",
+            out / "14_repair_time_exceedance.pdf",
+        )
 
 
 def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) -> None:
@@ -921,7 +1225,7 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
         ax.set_ylabel("Story")
         ax.set_yticks(range(1, config.num_stories + 1))
         ax.legend(frameon=False)
-        _save(fig, out / f"19_drift_profile_{level}.pdf")
+        _save(fig, out / f"24_drift_profile_{level}.pdf")
 
 
 def create_design_level_figures(config: StudyConfig) -> None:
