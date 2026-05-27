@@ -20,7 +20,13 @@ from scipy.stats import norm
 
 from .config import StudyConfig
 from .ida import _ida_analysis_delta_t_signature, angle_ida_schema, base_ida_schema, compatible_ida_schemas
-from .loss import component_repair_cost_contributions
+from .loss import (
+    _existing_pelicun_case_output_dir,
+    _explicit_structural_component_ids,
+    _read_numeric_pelicun_frame,
+    _repair_dv_column_component_id,
+    component_repair_cost_contributions,
+)
 from .utils import installed_package_version, project_root
 
 
@@ -121,6 +127,9 @@ LEGACY_FIGURE_NAMES = {
     "22_drift_profile_SLE.pdf",
     "22_drift_profile_DBE.pdf",
     "22_drift_profile_MCE.pdf",
+    "24_drift_profile_SLE.pdf",
+    "24_drift_profile_DBE.pdf",
+    "24_drift_profile_MCE.pdf",
 }
 
 
@@ -226,6 +235,7 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         "19_drift_profile_*.pdf",
         "20_drift_profile_*.pdf",
         "22_drift_profile_*.pdf",
+        "24_drift_profile_*.pdf",
     ):
         for path in out.glob(pattern):
             path.unlink()
@@ -912,6 +922,179 @@ def _plot_recovery_fraction_by_system(
         _save(fig, out / f"{order.get(system, 23)}_recovery_fraction_{system}.pdf")
 
 
+def _story_loss_targets(config: StudyConfig, im_values: list[float]) -> list[dict[str, float | str]]:
+    """为层损失分解图选择 5 个代表性烈度。"""
+
+    design_targets = _design_level_targets(config, im_values)
+    im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
+    selected_ims = {round(float(target["selected_im_g"]), 8) for target in design_targets}
+    high_candidates = im_array[im_array > (max(selected_ims) if selected_ims else 0.0) + 1.0e-8]
+    targets = list(design_targets)
+    if high_candidates.size:
+        for value in (high_candidates[min(len(high_candidates) - 1, int(round(0.60 * (len(high_candidates) - 1))))], high_candidates[-1]):
+            selected_im = float(value)
+            key = round(selected_im, 8)
+            if key in selected_ims:
+                continue
+            selected_ims.add(key)
+            targets.append(
+                {
+                    "level": f"IM {selected_im:.2f} g",
+                    "target_sa_g": selected_im,
+                    "selected_im_g": selected_im,
+                    "return_period_year": 0,
+                }
+            )
+    return targets[:5]
+
+
+def _parse_repair_sample_story(column: str) -> int | None:
+    """从 pelicun 维修样本列名末尾解析楼层编号。"""
+
+    parts = str(column).rsplit("-", maxsplit=3)
+    if len(parts) != 4:
+        return None
+    try:
+        return int(parts[-2])
+    except ValueError:
+        return None
+
+
+def _story_repair_cost_breakdown(
+    config: StudyConfig,
+    system: str,
+    im_value: float,
+) -> pd.DataFrame:
+    """读取 pelicun 逐样本输出并按楼层汇总维修费用。
+
+    这里只统计 ``Cost-*`` 构件维修费用列，显式跳过倒塌和不可修复重建列。
+    """
+
+    output_dir = _existing_pelicun_case_output_dir(system, im_value, 1.0, 1.0)
+    sample = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_sample.zip", compression="zip")
+    columns = ["story", "structural_cost_usd", "nonstructural_cost_usd"]
+    if sample.empty:
+        return pd.DataFrame(columns=columns)
+
+    structural_ids = _explicit_structural_component_ids(config, system)
+    story_values = {
+        story: {"structural_cost_usd": 0.0, "nonstructural_cost_usd": 0.0}
+        for story in range(1, config.num_stories + 1)
+    }
+    for column in sample.columns:
+        column_text = str(column)
+        if not column_text.startswith("Cost-") or column_text.startswith("Cost-replacement-"):
+            continue
+        story = _parse_repair_sample_story(column_text)
+        if story is None or story not in story_values:
+            continue
+        component_id = _repair_dv_column_component_id(column_text, "Cost")
+        category_column = "structural_cost_usd" if component_id in structural_ids else "nonstructural_cost_usd"
+        mean_cost = float(sample[column].mean())
+        if np.isfinite(mean_cost):
+            story_values[story][category_column] += mean_cost
+
+    rows = [
+        {
+            "story": story,
+            "structural_cost_usd": values["structural_cost_usd"],
+            "nonstructural_cost_usd": values["nonstructural_cost_usd"],
+        }
+        for story, values in story_values.items()
+    ]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _plot_story_loss_breakdown_by_system(
+    config: StudyConfig,
+    systems: list[str],
+    im_values: list[float],
+    out: Path,
+) -> None:
+    """分别绘制两个结构体系的逐层维修费用分解图。"""
+
+    targets = _story_loss_targets(config, im_values)
+    if not targets:
+        return
+
+    order = {"mrf": 24, "angle_mrf": 25}
+    for system in systems:
+        records = []
+        for target_index, target in enumerate(targets):
+            selected_im = float(target["selected_im_g"])
+            breakdown = _story_repair_cost_breakdown(config, system, selected_im)
+            if breakdown.empty:
+                continue
+            breakdown = breakdown.copy()
+            breakdown["target_index"] = target_index
+            breakdown["label"] = _target_label(target)
+            breakdown["IM_g"] = selected_im
+            records.append(breakdown)
+        if not records:
+            continue
+
+        data = pd.concat(records, ignore_index=True)
+        _style()
+        fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+        stories = np.arange(1, config.num_stories + 1, dtype=float)
+        bar_count = len(targets)
+        width = min(0.15, 0.76 / max(bar_count, 1))
+        offsets = (np.arange(bar_count, dtype=float) - (bar_count - 1) / 2.0) * width
+        structural_color = BASE_COLORS["blue"]
+        nonstructural_color = BASE_COLORS["gold"]
+
+        for target_index, offset in enumerate(offsets):
+            target_data = data[data["target_index"] == target_index].set_index("story")
+            structural = np.array(
+                [float(target_data.loc[story, "structural_cost_usd"]) if story in target_data.index else 0.0 for story in range(1, config.num_stories + 1)]
+            ) / 1000.0
+            nonstructural = np.array(
+                [float(target_data.loc[story, "nonstructural_cost_usd"]) if story in target_data.index else 0.0 for story in range(1, config.num_stories + 1)]
+            ) / 1000.0
+            x = stories + offset
+            label_structural = "Structural" if target_index == 0 else None
+            label_nonstructural = "Nonstructural" if target_index == 0 else None
+            ax.bar(
+                x,
+                structural,
+                width=width * 0.88,
+                color=structural_color,
+                edgecolor=_darken(structural_color, 0.45),
+                linewidth=0.25,
+                label=label_structural,
+            )
+            ax.bar(
+                x,
+                nonstructural,
+                width=width * 0.88,
+                bottom=structural,
+                color=nonstructural_color,
+                edgecolor=_darken(nonstructural_color, 0.45),
+                linewidth=0.25,
+                label=label_nonstructural,
+            )
+
+        ax.set_title(_system_label(system))
+        ax.set_xlabel("Story (five IM levels per story)")
+        ax.set_ylabel("Mean component repair cost (kUSD)")
+        ax.set_xticks(stories)
+        ax.set_xticklabels([str(story) for story in range(1, config.num_stories + 1)])
+        ax.set_xlim(0.42, config.num_stories + 0.58)
+        im_text = ", ".join(f"{float(target['selected_im_g']):.2f}" for target in targets)
+        ax.text(
+            0.98,
+            0.96,
+            f"IM left-to-right: {im_text} g",
+            ha="right",
+            va="top",
+            transform=ax.transAxes,
+            fontsize=7.0,
+            color="#555555",
+        )
+        ax.legend(frameon=False, loc="upper left")
+        _save(fig, out / f"{order.get(system, 25)}_story_repair_cost_breakdown_{system}.pdf")
+
+
 def _plot_component_contribution_axis(
     ax: plt.Axes,
     contribution: pd.DataFrame,
@@ -1112,6 +1295,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         _plot_mean_repair_time(config, base, systems, im_values, out)
         _plot_repair_cdf_by_system(config, base, systems, im_values, out)
         _plot_recovery_fraction_by_system(config, base, systems, im_values, out)
+        _plot_story_loss_breakdown_by_system(config, systems, im_values, out)
         _plot_component_loss_contributions(config, systems, im_values, out)
 
     if not resilience.empty:
@@ -1225,7 +1409,7 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
         ax.set_ylabel("Story")
         ax.set_yticks(range(1, config.num_stories + 1))
         ax.legend(frameon=False)
-        _save(fig, out / f"24_drift_profile_{level}.pdf")
+        _save(fig, out / f"26_drift_profile_{level}.pdf")
 
 
 def create_design_level_figures(config: StudyConfig) -> None:
