@@ -284,6 +284,7 @@ def build_imk_zero_length_hinge(
     node_j: int,
     imk_params: dict[str, float],
     rotational_dof: int = 3,
+    translational_stiffness: float | None = None,
 ) -> None:
     """根据 IMK 参数在当前 OpenSeesPy 模型中定义材料并创建零长度转动铰。
 
@@ -295,8 +296,9 @@ def build_imk_zero_length_hinge(
         ops.element("zeroLength", element_tag, node_i, node_j,
                     "-mat", mat_tag, "-dir", rotational_dof)
 
-    调用前须确保 ``node_i`` 和 ``node_j`` 已在模型中定义且坐标重合，
-    平移自由度通过 ``equalDOF`` 约束（本函数不处理节点创建与约束）。
+    调用前须确保 ``node_i`` 和 ``node_j`` 已在模型中定义且坐标重合。默认只在
+    转动自由度上放置 IMK 材料；若传入 ``translational_stiffness``，则同时在
+    1、2 平动自由度上放置高刚度弹性材料，用于避免额外 ``equalDOF`` 约束链。
 
     Parameters
     ----------
@@ -314,6 +316,9 @@ def build_imk_zero_length_hinge(
     rotational_dof : int, optional
         零长度单元约束的自由度编号，2D 模型中转动自由度为 3，
         默认 ``3``。
+    translational_stiffness : float | None, optional
+        平动自由度弹性刚度 [N/mm]。默认 ``None``，表示平移自由度由调用方
+        通过 ``equalDOF`` 等方式自行约束。
 
     Raises
     ------
@@ -373,14 +378,37 @@ def build_imk_zero_length_hinge(
         imk_params["D_pos"],
         imk_params["D_neg"],
     )
+    if translational_stiffness is None:
+        ops.element(
+            "zeroLength",
+            element_tag,
+            node_i,
+            node_j,
+            "-mat",
+            mat_tag,
+            "-dir",
+            rotational_dof,
+        )
+        return
+
+    if translational_stiffness <= 0.0:
+        raise ValueError("translational_stiffness 必须为正值。")
+    mat_tag_x = mat_tag * 10 + 1
+    mat_tag_y = mat_tag * 10 + 2
+    ops.uniaxialMaterial("Elastic", mat_tag_x, translational_stiffness)
+    ops.uniaxialMaterial("Elastic", mat_tag_y, translational_stiffness)
     ops.element(
         "zeroLength",
         element_tag,
         node_i,
         node_j,
         "-mat",
+        mat_tag_x,
+        mat_tag_y,
         mat_tag,
         "-dir",
+        1,
+        2,
         rotational_dof,
     )
 

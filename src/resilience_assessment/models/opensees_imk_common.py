@@ -28,6 +28,9 @@ MRF_BEAM_HINGE_MAT_BASE = 32000
 MRF_BEAM_INNER_NODE_BASE = 72000
 
 ELASTIC_BEAM_ELE_BASE = 20000
+IMK_STIFFNESS_MODIFIER = 10.0
+ELASTIC_BEAM_STIFFNESS_FACTOR = (IMK_STIFFNESS_MODIFIER + 1.0) / IMK_STIFFNESS_MODIFIER
+IMK_TRANSLATIONAL_STIFFNESS = 1.0e12
 
 
 def _bay_length(bay: int) -> float:
@@ -43,11 +46,11 @@ def _beam_area(d: float, bf: float, tf: float, tw: float) -> float:
 
 
 def _elastic_beam_properties(story: int) -> tuple[float, float]:
-    """返回弹性梁段使用的截面面积和强轴惯性矩。"""
+    """返回弹性梁段使用的截面面积和修正强轴惯性矩。"""
 
     d, bf, tf, tw = beam_dimensions_for_story(story)
     ix, _ = get_beam_properties(d, bf, tf, tw)
-    return _beam_area(d, bf, tf, tw), ix
+    return _beam_area(d, bf, tf, tw), ix * ELASTIC_BEAM_STIFFNESS_FACTOR
 
 
 @lru_cache(maxsize=None)
@@ -63,6 +66,7 @@ def _cached_beam_imk_params(story: int, bay: int) -> tuple[tuple[str, float], ..
         yield_stress_mpa=FY,
         element_length_mm=_bay_length(bay),
         section_name=f"WBeamS{story}B{bay}",
+        n_parameter=IMK_STIFFNESS_MODIFIER,
         warn=False,
     )
     return tuple(sorted((key, float(value)) for key, value in params.items()))
@@ -93,8 +97,6 @@ def create_mrf_imk_beams() -> None:
             node_beam_r = MRF_BEAM_INNER_NODE_BASE + story * 100 + bay * 10 + 2
             ops.node(node_beam_l, X_COORDS[bay - 1], y)
             ops.node(node_beam_r, X_COORDS[bay], y)
-            ops.equalDOF(node_col_l, node_beam_l, 1, 2)
-            ops.equalDOF(node_col_r, node_beam_r, 1, 2)
 
             params = _beam_imk_params(story, bay)
             ele_hinge_l = MRF_BEAM_HINGE_ELE_BASE + story * 100 + bay * 10 + 1
@@ -107,6 +109,7 @@ def create_mrf_imk_beams() -> None:
                 node_i=node_col_l,
                 node_j=node_beam_l,
                 imk_params=params,
+                translational_stiffness=IMK_TRANSLATIONAL_STIFFNESS,
             )
             build_imk_zero_length_hinge(
                 mat_tag=mat_hinge_r,
@@ -114,5 +117,6 @@ def create_mrf_imk_beams() -> None:
                 node_i=node_col_r,
                 node_j=node_beam_r,
                 imk_params=params,
+                translational_stiffness=IMK_TRANSLATIONAL_STIFFNESS,
             )
             _create_elastic_beam(ELASTIC_BEAM_ELE_BASE + story * 100 + bay, node_beam_l, node_beam_r, story)
