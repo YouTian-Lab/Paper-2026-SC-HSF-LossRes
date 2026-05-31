@@ -39,7 +39,9 @@ from .plots import (
     _style,
     _subplots,
     _system_color,
+    _system_line_style,
     _system_label,
+    _system_marker,
 )
 from .utils import project_root
 
@@ -122,9 +124,12 @@ def run_model_plot_stage(config: StudyConfig) -> None:
 def _remove_old_model_stage_figures(out: Path) -> None:
     """清理旧编号的模型展示图，避免 figures 中保留过期 PDF。"""
 
-    for pattern in ("*_model_*.pdf", "*_mode_shape_*.pdf"):
-        for path in out.glob(pattern):
-            path.unlink()
+    # 只清理模型展示阶段自己的图，避免误删名称中包含 ``model_SC`` 的损失结果图。
+    for system in ("mrf", "angle_mrf", "model_SC_angle_mrf"):
+        for order, kind in ((1, "model"), (2, "model"), (3, "model"), (4, "mode_shape"), (5, "mode_shape"), (6, "mode_shape")):
+            path = out / f"{order}_{kind}_{system}.pdf"
+            if path.exists():
+                path.unlink()
     for name in (
         "5_hinge_hysteresis_moment_rotation.pdf",
         "5_cyclic_pushover_curve.pdf",
@@ -331,7 +336,7 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
     for ax, (_, group) in zip(axes, hysteresis.groupby("model", sort=False)):
         model = str(group["model"].iloc[0])
         color = model_colors.get(model, BASE_COLORS["green"])
-        ax.plot(group["rotation_rad"], group["moment_kn_m"], color=color, linewidth=0.9)
+        ax.plot(group["rotation_rad"], group["moment_kn_m"], color=color, linewidth=1.05)
         ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
         ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
         ax.set_title(model)
@@ -411,14 +416,19 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
             group["roof_displacement_mm"],
             group["base_shear_kN"],
             color=color,
-            linewidth=1.1,
+            linewidth=1.25,
+            linestyle=_system_line_style(system),
+            marker=_system_marker(system),
+            markevery=max(len(group) // 18, 1),
+            markeredgecolor=_darken(color, 0.45),
+            markeredgewidth=0.35,
             label=_system_label(system),
         )
     ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
     ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
     ax.set_xlabel("Roof displacement (mm)")
     ax.set_ylabel("Base shear (kN)")
-    ax.legend(frameon=False)
+    ax.legend(loc="best")
     _save(fig, out / "8_cyclic_pushover_curve.pdf")
 
 

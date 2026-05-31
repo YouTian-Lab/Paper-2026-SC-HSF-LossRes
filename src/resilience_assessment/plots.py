@@ -38,10 +38,11 @@ WIDE_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in WIDE_FIGURE_SIZE_CM)
 COMPONENT_FIGURE_SIZE_CM = (18.0, 8.0)
 COMPONENT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in COMPONENT_FIGURE_SIZE_CM)
 DEFAULT_FONT_SIZE_PT = 10
+JOURNAL_DPI = 600
 
 BASE_COLORS = {
     "gold": "#fcbb44",
-    "rose": "#7a70b5",
+    "rose": "#b55f78",
     "purple": "#7a70b5",
     "blue": "#839dd1",
     "green": "#81b3a9",
@@ -57,25 +58,37 @@ SYSTEM_LABELS = {
     "model_SC_angle_mrf": "SC angle",
 }
 LOSS_STACK_COLUMNS = [
-    ("repair_cost_structural_usd", "Structural repair", BASE_COLORS["gold"], ""),
-    ("repair_cost_nonstructural_usd", "Nonstructural repair", BASE_COLORS["blue"], ""),
+    ("repair_cost_structural_usd", "Structural repair", BASE_COLORS["blue"], ""),
+    ("repair_cost_nonstructural_usd", "Nonstructural repair", BASE_COLORS["gold"], ""),
     ("replacement_cost_collapse_usd", "Collapse replacement", BASE_COLORS["purple"], "///"),
-    ("replacement_cost_irreparable_usd", "Irreparable replacement", BASE_COLORS["purple"], ""),
+    ("replacement_cost_irreparable_usd", "Irreparable replacement", BASE_COLORS["rose"], ""),
 ]
 TIME_STACK_COLUMNS = [
-    ("repair_time_structural_days", "Structural repair", BASE_COLORS["gold"], ""),
-    ("repair_time_nonstructural_days", "Nonstructural repair", BASE_COLORS["blue"], ""),
+    ("repair_time_structural_days", "Structural repair", BASE_COLORS["blue"], ""),
+    ("repair_time_nonstructural_days", "Nonstructural repair", BASE_COLORS["gold"], ""),
     ("replacement_time_collapse_days", "Collapse replacement", BASE_COLORS["purple"], "///"),
-    ("replacement_time_irreparable_days", "Irreparable replacement", BASE_COLORS["purple"], ""),
+    ("replacement_time_irreparable_days", "Irreparable replacement", BASE_COLORS["rose"], ""),
 ]
 COMPONENT_CATEGORY_COLORS = {
-    "structural": BASE_COLORS["gold"],
-    "nonstructural": BASE_COLORS["blue"],
+    "structural": BASE_COLORS["blue"],
+    "nonstructural": BASE_COLORS["gold"],
 }
 COMPONENT_CATEGORY_LABELS = {
     "structural": "Structural components",
     "nonstructural": "Nonstructural components",
 }
+SYSTEM_LINE_STYLES = {
+    "mrf": "-",
+    "angle_mrf": "--",
+    "model_SC_angle_mrf": "-.",
+}
+SYSTEM_MARKERS = {
+    "mrf": "o",
+    "angle_mrf": "s",
+    "model_SC_angle_mrf": "^",
+}
+GRID_COLOR = "#d7d7d7"
+AXIS_COLOR = "#3f3f3f"
 LEGACY_FIGURE_NAMES = {
     "ida_curves.pdf",
     "ida_curves_mrf.pdf",
@@ -181,16 +194,33 @@ def _short_system_label(system: str) -> str:
     }.get(system, system)
 
 
+def _system_line_style(system: str) -> str:
+    """返回结构体系曲线的线型，便于黑白打印时仍能区分。"""
+
+    return SYSTEM_LINE_STYLES.get(system, "-")
+
+
+def _system_marker(system: str) -> str:
+    """返回结构体系曲线的标记符号。"""
+
+    return SYSTEM_MARKERS.get(system, "o")
+
+
 def _style() -> None:
     """设置统一的论文绘图风格。"""
 
     plt.rcParams.update(
         {
-            "font.family": "Calibri",
+            "font.family": "sans-serif",
+            "font.sans-serif": ["Calibri", "Arial", "DejaVu Sans"],
             "axes.unicode_minus": False,
             "pdf.fonttype": 42,
             "ps.fonttype": 42,
             "figure.figsize": DEFAULT_FIGURE_SIZE_IN,
+            "figure.dpi": JOURNAL_DPI,
+            "savefig.dpi": JOURNAL_DPI,
+            "savefig.facecolor": "white",
+            "savefig.edgecolor": "white",
             "font.size": DEFAULT_FONT_SIZE_PT,
             "axes.labelsize": DEFAULT_FONT_SIZE_PT,
             "xtick.labelsize": DEFAULT_FONT_SIZE_PT,
@@ -198,8 +228,28 @@ def _style() -> None:
             "legend.fontsize": DEFAULT_FONT_SIZE_PT,
             "axes.titlesize": DEFAULT_FONT_SIZE_PT,
             "axes.linewidth": 0.6,
+            "axes.edgecolor": AXIS_COLOR,
+            "axes.labelcolor": AXIS_COLOR,
+            "axes.axisbelow": True,
             "xtick.direction": "in",
             "ytick.direction": "in",
+            "xtick.color": AXIS_COLOR,
+            "ytick.color": AXIS_COLOR,
+            "xtick.major.size": 3.0,
+            "ytick.major.size": 3.0,
+            "xtick.major.width": 0.6,
+            "ytick.major.width": 0.6,
+            "xtick.minor.size": 1.8,
+            "ytick.minor.size": 1.8,
+            "xtick.minor.width": 0.45,
+            "ytick.minor.width": 0.45,
+            "legend.frameon": False,
+            "legend.handlelength": 1.6,
+            "legend.handletextpad": 0.35,
+            "legend.labelspacing": 0.25,
+            "lines.linewidth": 1.1,
+            "lines.markersize": 3.0,
+            "hatch.linewidth": 0.35,
             "axes.prop_cycle": plt.cycler(
                 color=[
                     BASE_COLORS["gold"],
@@ -218,13 +268,42 @@ def _subplots() -> tuple[plt.Figure, plt.Axes]:
     return plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
 
 
+def _polish_axes(ax: plt.Axes) -> None:
+    """统一坐标轴线宽、刻度和轻量网格，使图件适合期刊排版。"""
+
+    if not ax.get_visible():
+        return
+    for spine in ax.spines.values():
+        spine.set_linewidth(0.6)
+        spine.set_color(AXIS_COLOR)
+    ax.tick_params(axis="both", which="both", direction="in", top=True, right=True)
+    if ax.get_xscale() == "log" or ax.get_yscale() == "log":
+        ax.grid(True, which="major", color=GRID_COLOR, linewidth=0.35, alpha=0.72)
+        ax.grid(True, which="minor", color=GRID_COLOR, linewidth=0.25, alpha=0.35)
+    else:
+        ax.grid(True, axis="y", which="major", color=GRID_COLOR, linewidth=0.35, alpha=0.72)
+
+
+def _polish_figure(fig: plt.Figure) -> None:
+    """保存前统一润色整张图的所有坐标轴。"""
+
+    for ax in fig.axes:
+        _polish_axes(ax)
+    try:
+        fig.align_xlabels()
+        fig.align_ylabels()
+    except ValueError:
+        pass
+
+
 def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None) -> None:
     """保存 PDF 图件并关闭 Matplotlib figure。"""
 
     path.parent.mkdir(parents=True, exist_ok=True)
+    _polish_figure(fig)
     if tight_layout:
-        fig.tight_layout()
-    fig.savefig(path, bbox_inches=bbox_inches)
+        fig.tight_layout(pad=0.45)
+    fig.savefig(path, dpi=JOURNAL_DPI, bbox_inches=bbox_inches or "tight", pad_inches=0.025)
     plt.close(fig)
 
 
@@ -265,10 +344,21 @@ def _draw_ida_system(ax: plt.Axes, group: pd.DataFrame, system: str, show_label:
     record_color = _lighten(color, 0.60)
     for _, record_group in group.groupby("record"):
         record_group = record_group.sort_values("IM_g")
-        ax.plot(record_group["max_pid"] * 100.0, record_group["IM_g"], color=record_color, linewidth=0.5)
+        ax.plot(record_group["max_pid"] * 100.0, record_group["IM_g"], color=record_color, linewidth=0.45, alpha=0.58)
     mean = group.groupby("IM_g", as_index=False)["max_pid"].mean()
     label = _system_label(system) if show_label else None
-    ax.plot(mean["max_pid"] * 100.0, mean["IM_g"], marker="o", linewidth=1.2, color=color, label=label)
+    ax.plot(
+        mean["max_pid"] * 100.0,
+        mean["IM_g"],
+        marker=_system_marker(system),
+        markersize=3.2,
+        markeredgecolor=_darken(color, 0.45),
+        markeredgewidth=0.35,
+        linewidth=1.25,
+        linestyle=_system_line_style(system),
+        color=color,
+        label=label,
+    )
 
 
 def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
@@ -306,7 +396,7 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
     for system, group in ida.groupby("system"):
         _draw_ida_system(ax, group, system)
     _format_ida_axes(ax, ida)
-    ax.legend(frameon=False)
+    ax.legend(loc="best")
     _save(fig, out / "9_ida_curves.pdf")
 
     for system, group in ida.groupby("system"):
@@ -374,8 +464,16 @@ def plot_hazard(out: Path) -> None:
     anchors = pd.read_csv(anchors_path)
     _style()
     fig, ax = _subplots()
-    ax.loglog(curve["sa_g"], curve["annual_frequency"], color=_darken(BASE_COLORS["green"], 0.50), linewidth=1.2)
-    ax.scatter(anchors["sa_g"], anchors["annual_frequency"], color=BASE_COLORS["gold"], s=18, zorder=3)
+    ax.loglog(curve["sa_g"], curve["annual_frequency"], color=_darken(BASE_COLORS["green"], 0.50), linewidth=1.35)
+    ax.scatter(
+        anchors["sa_g"],
+        anchors["annual_frequency"],
+        color=BASE_COLORS["gold"],
+        edgecolor=_darken(BASE_COLORS["gold"], 0.45),
+        linewidth=0.35,
+        s=20,
+        zorder=3,
+    )
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
     _format_annual_frequency_axis(ax)
     _save(fig, out / "13_hazard_curve.pdf")
@@ -821,22 +919,33 @@ def _plot_loss_cdf_axis(
     value_column: str,
     value_scale: float,
     xlabel: str,
+    *,
+    show_legend: bool = True,
 ) -> None:
     """在单个坐标轴上绘制一个结构体系的费用或时间 CDF。"""
 
     colors = _representative_target_colors(len(targets))
-    for target, color in zip(targets, colors):
+    line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
+    for index, (target, color) in enumerate(zip(targets, colors)):
         selected_im = float(target["selected_im_g"])
         group = system_loss[np.isclose(system_loss["IM_g"].astype(float), selected_im)]
         x, y = _empirical_cdf(group[value_column] / value_scale)
         if x.size == 0:
             continue
-        ax.plot(x, y, color=color, linewidth=1.0, label=_target_label(target))
+        ax.plot(
+            x,
+            y,
+            color=color,
+            linewidth=1.15,
+            linestyle=line_styles[index % len(line_styles)],
+            label=_target_label(target),
+        )
     ax.set_xlabel(xlabel)
     ax.set_ylabel("Cumulative probability")
     ax.set_ylim(0.0, 1.02)
     ax.set_xlim(left=0.0)
-    ax.legend(frameon=False, fontsize=6.5, handlelength=1.4, labelspacing=0.18)
+    if show_legend:
+        ax.legend(fontsize=6.5, handlelength=1.5, labelspacing=0.18)
 
 
 def _plot_repair_cdf_by_system(
@@ -868,6 +977,7 @@ def _plot_repair_cdf_by_system(
             "repair_cost_total_usd",
             1000.0,
             "Repair cost (kUSD)",
+            show_legend=False,
         )
         _plot_loss_cdf_axis(
             axes[1],
@@ -876,10 +986,24 @@ def _plot_repair_cdf_by_system(
             "repair_time_days",
             1.0,
             "Repair time (days)",
+            show_legend=False,
         )
         axes[1].set_ylabel("")
-        fig.suptitle(_system_label(system), fontsize=DEFAULT_FONT_SIZE_PT)
-        fig.subplots_adjust(left=0.09, right=0.98, bottom=0.17, top=0.86, wspace=0.16)
+        handles, labels = axes[0].get_legend_handles_labels()
+        fig.suptitle(_system_label(system), fontsize=DEFAULT_FONT_SIZE_PT, y=0.99)
+        if handles:
+            fig.legend(
+                handles,
+                labels,
+                loc="upper center",
+                bbox_to_anchor=(0.5, 0.92),
+                ncol=min(3, len(handles)),
+                fontsize=6.5,
+                handlelength=1.5,
+                labelspacing=0.18,
+                frameon=False,
+            )
+        fig.subplots_adjust(left=0.09, right=0.98, bottom=0.17, top=0.78, wspace=0.16)
         _save(
             fig,
             out / f"{order.get(system, 25)}_repair_cost_time_cdf_{system}.pdf",
@@ -915,6 +1039,7 @@ def _plot_recovery_fraction_by_system(
     horizon_days = int(max(365.0, float(config.building.replacement_time_days)))
     days = np.linspace(0.0, float(horizon_days), 241)
     colors = _representative_target_colors(len(targets))
+    line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
     order = {"mrf": 26, "angle_mrf": 27, "model_SC_angle_mrf": 28}
     for system in systems:
         system_loss = base[base["system"].astype(str) == system].copy()
@@ -922,7 +1047,7 @@ def _plot_recovery_fraction_by_system(
             continue
         _style()
         fig, ax = _subplots()
-        for target, color in zip(targets, colors):
+        for index, (target, color) in enumerate(zip(targets, colors)):
             selected_im = float(target["selected_im_g"])
             group = system_loss[np.isclose(system_loss["IM_g"].astype(float), selected_im)]
             if group.empty:
@@ -931,7 +1056,8 @@ def _plot_recovery_fraction_by_system(
                 days,
                 _recovery_fraction_curve(group["recovery_time_days"], days),
                 color=color,
-                linewidth=1.1,
+                linewidth=1.15,
+                linestyle=line_styles[index % len(line_styles)],
                 label=_target_label(target),
             )
         ax.set_title(_system_label(system))
@@ -939,8 +1065,11 @@ def _plot_recovery_fraction_by_system(
         ax.set_ylabel("Recovery fraction")
         ax.set_xlim(0.0, float(horizon_days))
         ax.set_ylim(0.0, 1.02)
-        ax.legend(frameon=False, fontsize=6.5, handlelength=1.4, labelspacing=0.18)
-        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}.pdf")
+        handles, _ = ax.get_legend_handles_labels()
+        if handles:
+            fig.subplots_adjust(right=0.68)
+            _external_legend(ax, handles, anchor_x=1.04)
+        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}.pdf", tight_layout=False, bbox_inches="tight")
 
 
 def _story_loss_targets(config: StudyConfig, im_values: list[float]) -> list[dict[str, float | str]]:
@@ -1061,8 +1190,8 @@ def _plot_story_loss_breakdown_by_system(
         bar_count = len(targets)
         width = min(0.15, 0.76 / max(bar_count, 1))
         offsets = (np.arange(bar_count, dtype=float) - (bar_count - 1) / 2.0) * width
-        structural_color = BASE_COLORS["blue"]
-        nonstructural_color = BASE_COLORS["gold"]
+        structural_color = COMPONENT_CATEGORY_COLORS["structural"]
+        nonstructural_color = COMPONENT_CATEGORY_COLORS["nonstructural"]
 
         for target_index, offset in enumerate(offsets):
             target_data = data[data["target_index"] == target_index].set_index("story")
@@ -1096,23 +1225,24 @@ def _plot_story_loss_breakdown_by_system(
             )
 
         ax.set_title(_system_label(system))
-        ax.set_xlabel("Story (five IM levels per story)")
+        ax.set_xlabel("Story")
         ax.set_ylabel("Mean component repair cost (kUSD)")
         ax.set_xticks(stories)
         ax.set_xticklabels([str(story) for story in range(1, config.num_stories + 1)])
         ax.set_xlim(0.42, config.num_stories + 0.58)
+        ax.margins(y=0.12)
         im_text = ", ".join(f"{float(target['selected_im_g']):.2f}" for target in targets)
         ax.text(
             0.98,
             0.96,
-            f"IM left-to-right: {im_text} g",
+            f"Bar order by IM: {im_text} g",
             ha="right",
             va="top",
             transform=ax.transAxes,
             fontsize=7.0,
             color="#555555",
         )
-        ax.legend(frameon=False, loc="upper left")
+        ax.legend(loc="upper left")
         _save(fig, out / f"{order.get(system, 31)}_story_repair_cost_breakdown_{system}.pdf")
 
 
@@ -1247,13 +1377,22 @@ def _plot_mean_repair_time(
     ]
 
     ax.set_xticks(x)
-    ax.set_xticklabels([f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values])
+    ax.set_xticklabels(
+        [f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values],
+        rotation=45,
+        ha="right",
+        rotation_mode="anchor",
+    )
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
     ax.set_ylabel("Mean sequential repair time (days)")
     _add_return_period_lines(ax, im_values)
-    fig.subplots_adjust(bottom=0.16, right=0.68, top=0.96)
+    fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
     _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
-    _external_legend(ax, component_handles + probability_handles)
+    note_handles = []
+    if systems:
+        order_text = ", ".join(_short_system_label(system) for system in systems)
+        note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
+    _external_legend(ax, component_handles + probability_handles + note_handles)
     _save(fig, out / "15_mean_repair_time.pdf", tight_layout=False, bbox_inches="tight")
 
 
@@ -1293,13 +1432,22 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             for _, label, color, hatch in LOSS_STACK_COLUMNS
         ]
         ax.set_xticks(x)
-        ax.set_xticklabels([f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values])
+        ax.set_xticklabels(
+            [f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values],
+            rotation=45,
+            ha="right",
+            rotation_mode="anchor",
+        )
         ax.set_xlabel(r"$S_a(T_1)$ (g)")
         ax.set_ylabel("Mean repair cost (kUSD)")
         _add_return_period_lines(ax, im_values)
-        fig.subplots_adjust(bottom=0.16, right=0.68, top=0.96)
+        fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
         _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
-        _external_legend(ax, component_handles + probability_handles)
+        note_handles = []
+        if systems:
+            order_text = ", ".join(_short_system_label(system) for system in systems)
+            note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
+        _external_legend(ax, component_handles + probability_handles + note_handles)
         _save(fig, out / "14_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
         _plot_mean_repair_time(config, base, systems, im_values, out)
         _plot_repair_cdf_by_system(config, base, systems, im_values, out)
@@ -1313,17 +1461,19 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         if "angle_time_factor" in base.columns:
             base = base[base["angle_time_factor"] == 1.0]
         for system, group in base.groupby("system"):
+            group = group.sort_values("IM_g")
             ax.plot(
                 group["IM_g"],
                 group["resilience_index_365d"],
-                marker="o",
+                marker=_system_marker(system),
+                linestyle=_system_line_style(system),
                 color=_system_color(system),
                 label=_system_label(system),
             )
         ax.set_xlabel(r"$S_a(T_1)$ (g)")
         ax.set_ylabel("Resilience index")
         ax.set_ylim(0.0, 1.02)
-        ax.legend(frameon=False)
+        ax.legend(loc="best")
         _save(fig, out / "19_resilience_index.pdf")
 
 
@@ -1356,12 +1506,14 @@ def _plot_risk_exceedance(
             positive[threshold_column].astype(float) / threshold_scale,
             positive["annual_frequency"].astype(float),
             color=_system_color(system),
-            linewidth=1.1,
+            linewidth=1.25,
+            linestyle=_system_line_style(system),
             label=_system_label(system),
         )
     ax.set_xlabel(xlabel)
+    ax.set_xlim(left=0.0)
     _format_annual_frequency_axis(ax)
-    ax.legend(frameon=False)
+    ax.legend(loc="best")
     _save(fig, output_path)
 
 
@@ -1380,7 +1532,14 @@ def plot_risk(out: Path) -> None:
             _style()
             fig, ax = _subplots()
             colors = [_system_color(system) for system in base["system"]]
-            ax.bar([_system_label(system) for system in base["system"]], base["mean_annual_loss_usd"] / 1000.0, color=colors)
+            edges = [_darken(color, 0.45) for color in colors]
+            ax.bar(
+                [_short_system_label(system) for system in base["system"]],
+                base["mean_annual_loss_usd"] / 1000.0,
+                color=colors,
+                edgecolor=edges,
+                linewidth=0.35,
+            )
             ax.set_ylabel("Mean annual loss (kUSD)")
             _save(fig, out / "18_mean_annual_loss.pdf")
     if cost_exc_path.exists():
@@ -1413,11 +1572,19 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
         for system, group in level_data.groupby("system"):
             mean = group[story_cols].mean().to_numpy() * 100.0
             y = np.arange(1, config.num_stories + 1)
-            ax.plot(mean, y, marker="o", linewidth=1.1, color=_system_color(system), label=_system_label(system))
+            ax.plot(
+                mean,
+                y,
+                marker=_system_marker(system),
+                linestyle=_system_line_style(system),
+                linewidth=1.15,
+                color=_system_color(system),
+                label=_system_label(system),
+            )
         ax.set_xlabel("Peak interstory drift ratio (%)")
         ax.set_ylabel("Story")
         ax.set_yticks(range(1, config.num_stories + 1))
-        ax.legend(frameon=False)
+        ax.legend(loc="best")
         _save(fig, out / f"26_drift_profile_{level}.pdf")
 
 
