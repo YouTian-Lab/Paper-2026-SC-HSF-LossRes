@@ -8,7 +8,7 @@ import openseespy.opensees as ops
 
 from .config import StudyConfig
 from .edp import extract_edp
-from .models import model_module_for_system, opensees_common
+from .models import common_module_for_system, model_module_for_system
 from .records import GroundMotion, read_motion_csv
 from .utils import project_root
 
@@ -17,7 +17,7 @@ def _load_fem_modules(config: StudyConfig, system: str):
     """根据结构体系返回内置模型模块和共用分析函数。"""
 
     model = model_module_for_system(system, config.model_variant)
-    return model, opensees_common
+    return model, common_module_for_system(system)
 
 
 def _ops_path(path: Path) -> str:
@@ -29,7 +29,15 @@ def _ops_path(path: Path) -> str:
         return str(path)
 
 
-def configure_common_recorders(data_dir: Path, motion_tag: int, include_hinges: bool) -> None:
+def _response_nodes_for_system(config: StudyConfig, system: str) -> tuple[list[int], int, list[int]]:
+    if system == "model_SC_angle_mrf":
+        floors = [story * 100 + 33 for story in range(1, config.num_stories + 1)]
+        return floors, floors[-1], [11, 12, 13, 14, 15]
+    floors = [story * 100 + 3 for story in range(1, config.num_stories + 1)]
+    return floors, floors[-1], [1, 2, 3, 4, 5]
+
+
+def configure_common_recorders(config: StudyConfig, system: str, data_dir: Path, motion_tag: int, include_hinges: bool) -> None:
     """配置两个模型共用的 OpenSees recorder。
 
     参数
@@ -42,9 +50,9 @@ def configure_common_recorders(data_dir: Path, motion_tag: int, include_hinges: 
         是否额外输出角钢零长度铰的转角和力。
     """
 
-    floors = [103, 203, 303, 403, 503, 603]
+    floors, roof, base_nodes = _response_nodes_for_system(config, system)
     ops.recorder("Node", "-file", _ops_path(data_dir / "Disp_Floors.txt"), "-node", *floors, "-dof", 1, "disp")
-    ops.recorder("Node", "-file", _ops_path(data_dir / "Disp_Roof.txt"), "-node", 603, "-dof", 1, "disp")
+    ops.recorder("Node", "-file", _ops_path(data_dir / "Disp_Roof.txt"), "-node", roof, "-dof", 1, "disp")
     for story, node in enumerate(floors, start=1):
         ops.recorder(
             "Node",
@@ -56,9 +64,7 @@ def configure_common_recorders(data_dir: Path, motion_tag: int, include_hinges: 
             1,
             "accel",
         )
-    ops.recorder("Node", "-file", _ops_path(data_dir / "BaseReact.txt"), "-node", 1, 2, 3, 4, 5, "-dof", 1, "reaction")
-    ops.recorder("Element", "-file", _ops_path(data_dir / "Col_Sec1_Defo.txt"), "-eleRange", 10000, 19999, "section", 1, "deformation")
-    ops.recorder("Element", "-file", _ops_path(data_dir / "Col_Sec5_Defo.txt"), "-eleRange", 10000, 19999, "section", 5, "deformation")
+    ops.recorder("Node", "-file", _ops_path(data_dir / "BaseReact.txt"), "-node", *base_nodes, "-dof", 1, "reaction")
     if include_hinges:
         ops.recorder("Element", "-file", _ops_path(data_dir / "Hinge_Rotation.txt"), "-eleRange", 40000, 49999, "deformation")
         ops.recorder("Element", "-file", _ops_path(data_dir / "Hinge_Moment.txt"), "-eleRange", 40000, 49999, "force")
@@ -96,13 +102,19 @@ def run_single_motion(
             common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
             gravity_handler, system_name, modes = "Penalty", "UmfPack", 3
             transient_system, max_iter = "BandGeneral", 500
+            damping_omegas = (0, 1)
+        elif system == "model_SC_angle_mrf":
+            gravity_handler, system_name, modes = "Plain", "BandGeneral", 3
+            transient_system, max_iter = "UmfPack", 50
+            damping_omegas = (0, 2)
         else:
             gravity_handler, system_name, modes = "Transformation", "BandGeneral", 5
             transient_system, max_iter = "UmfPack", 1000
+            damping_omegas = (0, 1)
         common.apply_gravity_pattern()
         common.run_gravity_analysis(constraint_handler=gravity_handler, system_name=system_name)
         omegas, periods = common.run_modal_analysis(num_modes=modes)
-        common.apply_rayleigh_damping(omegas[0], omegas[1])
+        common.apply_rayleigh_damping(omegas[damping_omegas[0]], omegas[damping_omegas[1]])
 
         dt, acc = read_motion_csv(record.path)
         temp_file = data_dir / f"temp_accel_{motion_tag}.txt"
@@ -110,7 +122,7 @@ def run_single_motion(
         status["pga_g"] = float(max(abs(value) for value in acc) * scale)
         ops.timeSeries("Path", motion_tag, "-dt", dt, "-filePath", _ops_path(temp_file), "-factor", 9800.0 * scale)
         ops.pattern("UniformExcitation", 200, 1, "-accel", motion_tag)
-        configure_common_recorders(data_dir, motion_tag, include_hinges=(system == "angle_mrf"))
+        configure_common_recorders(config, system, data_dir, motion_tag, include_hinges=(system == "angle_mrf"))
 
         common.configure_transient_analysis(system_name=transient_system, max_iterations=max_iter)
         ok = common.run_transient_analysis(len(acc), dt, max_iterations=max_iter)

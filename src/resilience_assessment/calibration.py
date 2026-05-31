@@ -8,14 +8,14 @@ import openseespy.opensees as ops
 import pandas as pd
 
 from .config import StudyConfig
-from .models import model_module_for_system, opensees_common
+from .models import common_module_for_system, model_module_for_system
 
 
 def _load_modules(system: str, model_variant: str):
     """根据结构体系返回对应模型模块和共用 OpenSees 函数模块。"""
 
     model = model_module_for_system(system, model_variant)
-    return model, opensees_common
+    return model, common_module_for_system(system)
 
 
 def run_period_check(config: StudyConfig, output_path: Path) -> pd.DataFrame:
@@ -37,6 +37,9 @@ def run_period_check(config: StudyConfig, output_path: Path) -> pd.DataFrame:
         if system == "angle_mrf":
             common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
             gravity = ("Penalty", "UmfPack")
+            modes = 3
+        elif system == "model_SC_angle_mrf":
+            gravity = ("Plain", "BandGeneral")
             modes = 3
         else:
             gravity = ("Transformation", "BandGeneral")

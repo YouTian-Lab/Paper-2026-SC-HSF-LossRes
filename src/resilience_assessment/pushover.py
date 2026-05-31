@@ -20,6 +20,7 @@ import pandas as pd
 from .config import StudyConfig
 from .ida import create_general_model_wrapper
 from .models.imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters
+from .models.model_SC_angle_mrf import build_sc_zero_length_rotational_hinge
 from .models.opensees_common import (
     ES,
     FY,
@@ -59,7 +60,7 @@ def _save_default_model(wrapper, path: Path) -> None:
     """调用 GeneralModelWrapper 默认模型绘图函数并保存当前图件。"""
 
     _style()
-    wrapper.PlotModel()
+    wrapper.PlotModel(node_labels=0, element_labels=0)
     _figure_from_general_model_wrapper(path)
     ops.wipe()
 
@@ -69,7 +70,7 @@ def _plot_model_and_mode(config: StudyConfig, system: str, out: Path) -> None:
 
     color = _system_color(system)
     wrapper = create_general_model_wrapper(config, system)
-    model_order = {"mrf": 1, "angle_mrf": 2}.get(system, 2)
+    model_order = {"mrf": 1, "angle_mrf": 2, "model_SC_angle_mrf": 3}.get(system, 3)
     _save_default_model(wrapper, out / f"{model_order}_model_{system}.pdf")
 
     # GeneralModelWrapper.Plot_Mode_Shape 内部使用动画函数 anim_mode，在非交互后端保存 PDF 时
@@ -98,7 +99,7 @@ def _plot_model_and_mode(config: StudyConfig, system: str, out: Path) -> None:
             "markersize": 1.2,
         },
     )
-    mode_order = {"mrf": 3, "angle_mrf": 4}.get(system, 4)
+    mode_order = {"mrf": 4, "angle_mrf": 5, "model_SC_angle_mrf": 6}.get(system, 6)
     _figure_from_general_model_wrapper(out / f"{mode_order}_mode_shape_{system}.pdf")
     ops.wipe()
 
@@ -121,7 +122,14 @@ def run_model_plot_stage(config: StudyConfig) -> None:
 def _remove_old_model_stage_figures(out: Path) -> None:
     """清理旧编号的模型展示图，避免 figures 中保留过期 PDF。"""
 
-    for name in ("5_cyclic_pushover_curve.pdf",):
+    for pattern in ("*_model_*.pdf", "*_mode_shape_*.pdf"):
+        for path in out.glob(pattern):
+            path.unlink()
+    for name in (
+        "5_hinge_hysteresis_moment_rotation.pdf",
+        "5_cyclic_pushover_curve.pdf",
+        "6_cyclic_pushover_curve.pdf",
+    ):
         path = out / name
         if path.exists():
             path.unlink()
@@ -271,14 +279,37 @@ def _representative_angle_hysteresis() -> pd.DataFrame:
     return response
 
 
+def _representative_sc_angle_hysteresis() -> pd.DataFrame:
+    """计算 SC angle 代表性节点的多圈弯矩-转角滞回响应。"""
+
+    story = HINGE_HYSTERESIS_STORY
+
+    def define_spring(mat_tag: int, element_tag: int, node_i: int, node_j: int) -> None:
+        """在单自由度试件中定义 SC 节点零长度转动弹簧。"""
+
+        build_sc_zero_length_rotational_hinge(
+            mat_tag=mat_tag,
+            element_tag=element_tag,
+            node_i=node_i,
+            node_j=node_j,
+            story=story,
+        )
+
+    response = _run_single_spring_protocol(define_spring)
+    response["model"] = "SC angle node"
+    return response
+
+
 def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
-    """绘制 IMK 节点与角钢节点的多圈弯矩-转角滞回曲线。"""
+    """绘制 IMK、角钢和 SC 节点的多圈弯矩-转角滞回曲线。"""
 
     frames: list[pd.DataFrame] = []
     if "mrf" in config.systems:
         frames.append(_representative_imk_hysteresis())
     if "angle_mrf" in config.systems:
         frames.append(_representative_angle_hysteresis())
+    if "model_SC_angle_mrf" in config.systems:
+        frames.append(_representative_sc_angle_hysteresis())
     hysteresis = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     if hysteresis.empty:
         return hysteresis
@@ -288,12 +319,14 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
     hysteresis.to_csv(result_path, index=False)
 
     _style()
-    fig, axes = plt.subplots(1, len(frames), figsize=WIDE_FIGURE_SIZE_IN, sharey=True)
+    width_scale = max(1.0, len(frames) / 2.0)
+    fig, axes = plt.subplots(1, len(frames), figsize=(WIDE_FIGURE_SIZE_IN[0] * width_scale, WIDE_FIGURE_SIZE_IN[1]), sharey=True)
     if len(frames) == 1:
         axes = np.asarray([axes])
     model_colors = {
         "IMK beam hinge": _system_color("mrf"),
         "Replaceable-angle hinge": _system_color("angle_mrf"),
+        "SC angle node": _system_color("model_SC_angle_mrf"),
     }
     for ax, (_, group) in zip(axes, hysteresis.groupby("model", sort=False)):
         model = str(group["model"].iloc[0])
@@ -304,7 +337,7 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
         ax.set_title(model)
         ax.set_xlabel("Rotation (rad)")
     axes[0].set_ylabel("Moment (kN-m)")
-    _save(fig, out / "5_hinge_hysteresis_moment_rotation.pdf")
+    _save(fig, out / "7_hinge_hysteresis_moment_rotation.pdf")
     return hysteresis
 
 
@@ -365,9 +398,10 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
 
     if pushover.empty:
         return
-    old_path = out / "5_cyclic_pushover_curve.pdf"
-    if old_path.exists():
-        old_path.unlink()
+    for name in ("5_cyclic_pushover_curve.pdf", "6_cyclic_pushover_curve.pdf"):
+        old_path = out / name
+        if old_path.exists():
+            old_path.unlink()
     _style()
     fig, ax = _subplots()
     for system, group in pushover.groupby("system"):
@@ -385,7 +419,7 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
     ax.set_xlabel("Roof displacement (mm)")
     ax.set_ylabel("Base shear (kN)")
     ax.legend(frameon=False)
-    _save(fig, out / "6_cyclic_pushover_curve.pdf")
+    _save(fig, out / "8_cyclic_pushover_curve.pdf")
 
 
 def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:

@@ -1,8 +1,9 @@
 # 可更换耗能角钢钢框架地震韧性评估
 
-本项目用于对比 6 层普通钢框架（MRF）和可更换耗能角钢钢框架（Angle-MRF）的
-IDA 响应、FEMA P-58 损失、年化风险和恢复韧性。主流程使用 OpenSeesPy 建模，
-并通过 MDOFModel 操纵通用 OpenSeesPy 模型完成 IDA 与 pelicun 损失评估。
+本项目用于对比 6 层普通钢框架（MRF）、可更换耗能角钢钢框架（Angle-MRF）和
+SC angle 框架（`model_SC_angle_mrf`）的 IDA 响应、FEMA P-58 损失、年化风险和
+恢复韧性。主流程使用 OpenSeesPy 建模，并通过 MDOFModel 操纵通用 OpenSeesPy
+模型完成 IDA 与 pelicun 损失评估。
 
 ## 项目结构
 
@@ -43,6 +44,16 @@ conda activate .\.venv
 5. 年化风险和英文论文图件输出。
 
 默认 IDA 规模由 `data/default_config.json` 控制，目前使用 MDOFModel 内置 FEMA P-695 默认远场记录，不限制记录数量；当前 `.venv` 中该默认集为 22 条记录，并使用全部配置的 `Sa(T1)` 强度点。SLE/DBE/MCE 三水准非线性时程分析保留为可选函数，不再是损失/韧性主流程的必要步骤。
+
+默认配置现在包含 3 个结构体系：`mrf`、`angle_mrf` 和 `model_SC_angle_mrf`。其中
+`model_SC_angle_mrf` 对应 `6C-4.21-D/1Model.tcl` 转换得到的 OpenSeesPy 模型。
+如果 `data/ground_motions/model_SC_angle_mrf/` 不存在，程序会自动回退复用
+`angle_mrf`（再不行则 `mrf`）的记录目录。
+
+当前损失评估对 `angle_mrf` 仍启用完整的 `PRA1`--`PRA8` 与 `CUSTOM.REPLACEABLE_ANGLE`
+自定义构件。`model_SC_angle_mrf` 则只把最左、最右两跨外侧 4 个角钢节点映射为
+`CUSTOM.REPLACEABLE_ANGLE.PRA1`、`PRA2`、`PRA7`、`PRA8`；第 2、3 跨的 SC 节点当前
+仍忽略，不建立独立构件损失。普通钢节点 `B.10.35.021` 与 `B.10.35.031` 不再用于 SC 体系。
 
 ## 快速验证
 

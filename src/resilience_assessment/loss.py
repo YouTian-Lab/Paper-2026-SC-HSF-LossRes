@@ -19,6 +19,9 @@ from .components import (
     custom_angle_component_id,
     custom_angle_component_ids,
     custom_angle_components_for_mdof,
+    sc_angle_component_ids,
+    sc_angle_components_for_mdof,
+    sc_angle_rotation_edp_types,
     validate_standard_component_ids,
 )
 from .config import StudyConfig
@@ -52,7 +55,32 @@ OCCUPANCY_TO_MDOF = {
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_pra8_ida2d_bidir_{config.model_variant}_cost_time_v1"
+    return f"custom_angle_sc_outer_ida2d_bidir_{config.model_variant}_cost_time_v2"
+
+
+def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
+    """返回指定体系在损失评估中需要的自定义角钢 EDP 子集。"""
+
+    if system == "angle_mrf":
+        return angle_rotation_edp_types(config)
+    if system == "model_SC_angle_mrf":
+        return sc_angle_rotation_edp_types(config)
+    return tuple()
+
+
+def _custom_components_for_system(
+    config: StudyConfig,
+    system: str,
+    angle_cost_factor: float,
+    angle_time_factor: float,
+) -> pd.DataFrame | None:
+    """返回指定体系需要送入 pelicun 的自定义角钢构件表。"""
+
+    if system == "angle_mrf":
+        return custom_angle_components_for_mdof(config, angle_cost_factor, angle_time_factor)
+    if system == "model_SC_angle_mrf":
+        return sc_angle_components_for_mdof(config, angle_cost_factor, angle_time_factor)
+    return None
 
 
 def _loss_config_signature(config: StudyConfig) -> str:
@@ -368,6 +396,9 @@ def _explicit_structural_component_ids(config: StudyConfig, system: str) -> set[
     if system == "angle_mrf":
         structural_ids.add(custom_angle_component_id(config))
         structural_ids.update(custom_angle_component_ids(config))
+    elif system == "model_SC_angle_mrf":
+        structural_ids.add(custom_angle_component_id(config))
+        structural_ids.update(sc_angle_component_ids(config))
     return structural_ids
 
 
@@ -666,12 +697,13 @@ def _run_system_loss(
     filtered = pd.read_csv(filtered_csv)
     if filtered.empty:
         return []
-    if system == "angle_mrf":
-        edp_types = angle_rotation_edp_types(config)
+    edp_types = _custom_angle_edp_types_for_system(config, system)
+    if edp_types:
         has_3d_angle_edp = all(f"{edp}{suffix}" in filtered.columns for edp in edp_types for suffix in ("_X", "_Y"))
         has_2d_angle_edp = set(edp_types).issubset(filtered.columns)
         if not (has_3d_angle_edp or has_2d_angle_edp):
-            raise ValueError("angle_mrf 损失评估需要 IDA 结果中的 PRA1--PRA8 双向转角 EDP；请先重新运行 IDA 阶段。")
+            required = "/".join(edp_types)
+            raise ValueError(f"{system} 损失评估需要 IDA 结果中的 {required} 双向转角 EDP；请先重新运行 IDA 阶段。")
 
     assessment = PelicunLossAssessment(
         NumOfStories=config.num_stories,
@@ -703,13 +735,12 @@ def _run_system_loss(
     ):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
         output_dir = pelicun_case_output_dir(system, im_value, cost_factor, time_factor)
-        custom_components = None
-        if system == "angle_mrf":
-            custom_components = custom_angle_components_for_mdof(
-                config,
-                float(cost_factor),
-                float(time_factor),
-            )
+        custom_components = _custom_components_for_system(
+            config,
+            system,
+            float(cost_factor),
+            float(time_factor),
+        )
 
         try:
             results = assessment.LossAssessment(

@@ -49,22 +49,24 @@ BASE_COLORS = {
 SYSTEM_COLORS = {
     "mrf": BASE_COLORS["blue"],
     "angle_mrf": BASE_COLORS["gold"],
+    "model_SC_angle_mrf": BASE_COLORS["green"],
 }
 SYSTEM_LABELS = {
     "mrf": "Conventional MRF",
     "angle_mrf": "Replaceable-angle MRF",
+    "model_SC_angle_mrf": "SC angle",
 }
 LOSS_STACK_COLUMNS = [
-    ("repair_cost_structural_usd", "Structural repair", BASE_COLORS["gold"]),
-    ("repair_cost_nonstructural_usd", "Nonstructural repair", BASE_COLORS["blue"]),
-    ("replacement_cost_collapse_usd", "Collapse replacement", BASE_COLORS["purple"]),
-    ("replacement_cost_irreparable_usd", "Irreparable replacement", BASE_COLORS["green"]),
+    ("repair_cost_structural_usd", "Structural repair", BASE_COLORS["gold"], ""),
+    ("repair_cost_nonstructural_usd", "Nonstructural repair", BASE_COLORS["blue"], ""),
+    ("replacement_cost_collapse_usd", "Collapse replacement", BASE_COLORS["purple"], "///"),
+    ("replacement_cost_irreparable_usd", "Irreparable replacement", BASE_COLORS["purple"], ""),
 ]
 TIME_STACK_COLUMNS = [
-    ("repair_time_structural_days", "Structural repair", BASE_COLORS["gold"]),
-    ("repair_time_nonstructural_days", "Nonstructural repair", BASE_COLORS["blue"]),
-    ("replacement_time_collapse_days", "Collapse replacement", BASE_COLORS["purple"]),
-    ("replacement_time_irreparable_days", "Irreparable replacement", BASE_COLORS["green"]),
+    ("repair_time_structural_days", "Structural repair", BASE_COLORS["gold"], ""),
+    ("repair_time_nonstructural_days", "Nonstructural repair", BASE_COLORS["blue"], ""),
+    ("replacement_time_collapse_days", "Collapse replacement", BASE_COLORS["purple"], "///"),
+    ("replacement_time_irreparable_days", "Irreparable replacement", BASE_COLORS["purple"], ""),
 ]
 COMPONENT_CATEGORY_COLORS = {
     "structural": BASE_COLORS["gold"],
@@ -83,7 +85,9 @@ LEGACY_FIGURE_NAMES = {
     "resilience_index.pdf",
     "mean_annual_loss.pdf",
     "repair_cost_exceedance.pdf",
+    "5_hinge_hysteresis_moment_rotation.pdf",
     "5_cyclic_pushover_curve.pdf",
+    "6_cyclic_pushover_curve.pdf",
     "1_ida_curves.pdf",
     "2_ida_curves_mrf.pdf",
     "3_ida_curves_angle_mrf.pdf",
@@ -170,7 +174,11 @@ def _system_label(system: str) -> str:
 def _short_system_label(system: str) -> str:
     """返回紧凑图例中使用的结构体系英文简称。"""
 
-    return {"mrf": "MRF", "angle_mrf": "Angle MRF"}.get(system, system)
+    return {
+        "mrf": "MRF",
+        "angle_mrf": "Angle MRF",
+        "model_SC_angle_mrf": "SC angle",
+    }.get(system, system)
 
 
 def _style() -> None:
@@ -283,7 +291,7 @@ def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
 
 
 def plot_ida(ida: pd.DataFrame, out: Path) -> None:
-    """绘制 IDA 总对比曲线，并为两个结构体系分别输出单独图件。"""
+    """绘制 IDA 总对比曲线，并为各结构体系分别输出单独图件。"""
 
     _style()
     ida = _prepare_ida_data(ida)
@@ -291,7 +299,7 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
         fig, ax = _subplots()
         ax.text(0.5, 0.5, "No IDA data", ha="center", va="center", transform=ax.transAxes)
         ax.set_axis_off()
-        _save(fig, out / "7_ida_curves.pdf")
+        _save(fig, out / "9_ida_curves.pdf")
         return
 
     fig, ax = _subplots()
@@ -299,14 +307,14 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
         _draw_ida_system(ax, group, system)
     _format_ida_axes(ax, ida)
     ax.legend(frameon=False)
-    _save(fig, out / "7_ida_curves.pdf")
+    _save(fig, out / "9_ida_curves.pdf")
 
     for system, group in ida.groupby("system"):
         fig, ax = _subplots()
         _draw_ida_system(ax, group, system, show_label=False)
         _format_ida_axes(ax, group)
         ax.set_title(_system_label(system))
-        order = {"mrf": 8, "angle_mrf": 9}.get(system, 9)
+        order = {"mrf": 10, "angle_mrf": 11, "model_SC_angle_mrf": 12}.get(system, 12)
         _save(fig, out / f"{order}_ida_curves_{system}.pdf")
 
 
@@ -370,7 +378,7 @@ def plot_hazard(out: Path) -> None:
     ax.scatter(anchors["sa_g"], anchors["annual_frequency"], color=BASE_COLORS["gold"], s=18, zorder=3)
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
     _format_annual_frequency_axis(ax)
-    _save(fig, out / "10_hazard_curve.pdf")
+    _save(fig, out / "13_hazard_curve.pdf")
 
 
 def _bar_axis_position(sa: float, im_values: list[float]) -> float:
@@ -387,6 +395,17 @@ def _bar_axis_position(sa: float, im_values: list[float]) -> float:
         slope = (positions[-1] - positions[-2]) / (values[-1] - values[-2])
         return float(positions[-1] + (sa - values[-1]) * slope)
     return float(np.interp(sa, values, positions))
+
+
+def _grouped_bar_layout(system_count: int) -> tuple[float, np.ndarray]:
+    """返回并列柱图的柱宽和偏移，避免多体系柱子重叠。"""
+
+    if system_count <= 1:
+        return 0.48, np.array([0.0])
+    width = 0.30 if system_count == 2 else 0.24
+    spacing = width * 1.12
+    offsets = (np.arange(system_count, dtype=float) - (system_count - 1) / 2.0) * spacing
+    return width, offsets
 
 
 def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
@@ -408,7 +427,7 @@ def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
         ax.axvline(x_pos, color="#777777", linestyle=(0, (3, 3)), linewidth=0.8, zorder=0)
         ax.text(
             x_pos,
-            -0.08,
+            0.97,
             label,
             rotation=90,
             ha="center",
@@ -416,7 +435,7 @@ def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
             fontsize=7,
             color="#666666",
             transform=ax.get_xaxis_transform(),
-            clip_on=False,
+            clip_on=True,
         )
     ax.set_ylim(0.0, y_top)
 
@@ -549,7 +568,7 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
                 "median_g": fit[0],
                 "logstd": fit[1],
                 "drift_limit": config.loss.collapse_drift_ratio,
-                "source_ida_schema": source_schema or (angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config)),
+                "source_ida_schema": source_schema or (angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config, system)),
                 "source_ida_delta_t": _ida_analysis_delta_t_signature(config.ida_analysis_delta_t),
             }
         )
@@ -625,7 +644,8 @@ def _add_probability_cdf_curves(
     x_grid = [_bar_axis_position(sa, im_values) for sa in sa_grid]
     collapse_params = _load_or_fit_collapse_fragility(config, out)
     irreparable_params = _fit_irreparable_fragility(loss, out)
-    legend_handles: list[Line2D] = []
+    has_collapse_curve = False
+    has_irreparable_curve = False
 
     for system in systems:
         color = _darken(_system_color(system), 0.35)
@@ -641,9 +661,7 @@ def _add_probability_cdf_curves(
                 linestyle="-",
                 zorder=5,
             )
-            legend_handles.append(
-                Line2D([0], [0], color=color, linewidth=1.0, linestyle="-", label=f"{_short_system_label(system)} collapse CDF")
-            )
+            has_collapse_curve = True
         irreparable_row = irreparable_params[irreparable_params["system"] == system]
         if not irreparable_row.empty:
             median = float(irreparable_row.iloc[0]["median_g"])
@@ -656,9 +674,12 @@ def _add_probability_cdf_curves(
                 linestyle="--",
                 zorder=5,
             )
-            legend_handles.append(
-                Line2D([0], [0], color=color, linewidth=1.0, linestyle="--", label=f"{_short_system_label(system)} irreparable CDF")
-            )
+            has_irreparable_curve = True
+    legend_handles: list[Line2D] = []
+    if has_collapse_curve:
+        legend_handles.append(Line2D([0], [0], color="#555555", linewidth=1.0, linestyle="-", label="Collapse CDF"))
+    if has_irreparable_curve:
+        legend_handles.append(Line2D([0], [0], color="#555555", linewidth=1.0, linestyle="--", label="Irreparable CDF"))
     fig.canvas.draw_idle()
     return probability_ax, legend_handles
 
@@ -834,7 +855,7 @@ def _plot_repair_cdf_by_system(
     if not targets:
         return
 
-    order = {"mrf": 20, "angle_mrf": 21}
+    order = {"mrf": 23, "angle_mrf": 24, "model_SC_angle_mrf": 25}
     for system in systems:
         system_loss = base[base["system"].astype(str) == system].copy()
         if system_loss.empty:
@@ -861,7 +882,7 @@ def _plot_repair_cdf_by_system(
         fig.subplots_adjust(left=0.09, right=0.98, bottom=0.17, top=0.86, wspace=0.16)
         _save(
             fig,
-            out / f"{order.get(system, 21)}_repair_cost_time_cdf_{system}.pdf",
+            out / f"{order.get(system, 25)}_repair_cost_time_cdf_{system}.pdf",
             tight_layout=False,
         )
 
@@ -894,7 +915,7 @@ def _plot_recovery_fraction_by_system(
     horizon_days = int(max(365.0, float(config.building.replacement_time_days)))
     days = np.linspace(0.0, float(horizon_days), 241)
     colors = _representative_target_colors(len(targets))
-    order = {"mrf": 22, "angle_mrf": 23}
+    order = {"mrf": 26, "angle_mrf": 27, "model_SC_angle_mrf": 28}
     for system in systems:
         system_loss = base[base["system"].astype(str) == system].copy()
         if system_loss.empty:
@@ -919,7 +940,7 @@ def _plot_recovery_fraction_by_system(
         ax.set_xlim(0.0, float(horizon_days))
         ax.set_ylim(0.0, 1.02)
         ax.legend(frameon=False, fontsize=6.5, handlelength=1.4, labelspacing=0.18)
-        _save(fig, out / f"{order.get(system, 23)}_recovery_fraction_{system}.pdf")
+        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}.pdf")
 
 
 def _story_loss_targets(config: StudyConfig, im_values: list[float]) -> list[dict[str, float | str]]:
@@ -1017,7 +1038,7 @@ def _plot_story_loss_breakdown_by_system(
     if not targets:
         return
 
-    order = {"mrf": 24, "angle_mrf": 25}
+    order = {"mrf": 29, "angle_mrf": 30, "model_SC_angle_mrf": 31}
     for system in systems:
         records = []
         for target_index, target in enumerate(targets):
@@ -1092,7 +1113,7 @@ def _plot_story_loss_breakdown_by_system(
             color="#555555",
         )
         ax.legend(frameon=False, loc="upper left")
-        _save(fig, out / f"{order.get(system, 25)}_story_repair_cost_breakdown_{system}.pdf")
+        _save(fig, out / f"{order.get(system, 31)}_story_repair_cost_breakdown_{system}.pdf")
 
 
 def _plot_component_contribution_axis(
@@ -1153,7 +1174,7 @@ def _plot_component_loss_contributions(
     if not targets:
         return
 
-    order = {"SLE": 17, "DBE": 18, "MCE": 19}
+    order = {"SLE": 20, "DBE": 21, "MCE": 22}
     for index, target in enumerate(targets, start=17):
         level = str(target["level"])
         selected_im = float(target["selected_im_g"])
@@ -1196,20 +1217,18 @@ def _plot_mean_repair_time(
 ) -> None:
     """绘制平均顺序维修时间组成图，并叠加倒塌和不可修复概率 CDF。"""
 
-    required = {"system", "IM_g", *[column for column, _, _ in TIME_STACK_COLUMNS]}
+    required = {"system", "IM_g", *[column for column, _, _, _ in TIME_STACK_COLUMNS]}
     if not required.issubset(base.columns) or not im_values:
         return
     fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
     x = np.arange(len(im_values), dtype=float)
-    width = 0.34 if len(systems) > 1 else 0.48
-    offsets = np.linspace(-width / 2.0, width / 2.0, len(systems)) if len(systems) > 1 else np.array([0.0])
-    summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _ in TIME_STACK_COLUMNS]].mean()
+    width, offsets = _grouped_bar_layout(len(systems))
+    summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _, _ in TIME_STACK_COLUMNS]].mean()
     for offset, system in zip(offsets, systems):
         system_summary = summary[summary["system"] == system].set_index("IM_g")
         positions = x + offset
         bottom = np.zeros(len(im_values), dtype=float)
-        hatch = "///" if system == "angle_mrf" else ""
-        for column, _, color in TIME_STACK_COLUMNS:
+        for column, _, color, hatch in TIME_STACK_COLUMNS:
             values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values])
             ax.bar(
                 positions,
@@ -1223,12 +1242,8 @@ def _plot_mean_repair_time(
             )
             bottom = bottom + values
     component_handles = [
-        Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=label)
-        for _, label, color in TIME_STACK_COLUMNS
-    ]
-    system_handles = [
-        Patch(facecolor="white", edgecolor="#555555", label=_system_label("mrf")),
-        Patch(facecolor="white", edgecolor="#555555", hatch="///", label=_system_label("angle_mrf")),
+        Patch(facecolor=color, edgecolor=_darken(color, 0.50), hatch=hatch, label=label)
+        for _, label, color, hatch in TIME_STACK_COLUMNS
     ]
 
     ax.set_xticks(x)
@@ -1236,10 +1251,10 @@ def _plot_mean_repair_time(
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
     ax.set_ylabel("Mean sequential repair time (days)")
     _add_return_period_lines(ax, im_values)
-    fig.subplots_adjust(bottom=0.22, right=0.68)
+    fig.subplots_adjust(bottom=0.16, right=0.68, top=0.96)
     _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
-    _external_legend(ax, component_handles + system_handles + probability_handles)
-    _save(fig, out / "12_mean_repair_time.pdf", tight_layout=False, bbox_inches="tight")
+    _external_legend(ax, component_handles + probability_handles)
+    _save(fig, out / "15_mean_repair_time.pdf", tight_layout=False, bbox_inches="tight")
 
 
 def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
@@ -1252,17 +1267,15 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         if "angle_time_factor" in base.columns:
             base = base[base["angle_time_factor"] == 1.0]
         im_values = sorted(base["IM_g"].astype(float).unique())
-        systems = [system for system in ("mrf", "angle_mrf") if system in set(base["system"])]
+        systems = [system for system in ("mrf", "angle_mrf", "model_SC_angle_mrf") if system in set(base["system"])]
         x = np.arange(len(im_values), dtype=float)
-        width = 0.34 if len(systems) > 1 else 0.48
-        offsets = np.linspace(-width / 2.0, width / 2.0, len(systems)) if len(systems) > 1 else np.array([0.0])
-        summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _ in LOSS_STACK_COLUMNS]].mean()
+        width, offsets = _grouped_bar_layout(len(systems))
+        summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
         for offset, system in zip(offsets, systems):
             system_summary = summary[summary["system"] == system].set_index("IM_g")
             positions = x + offset
             bottom = np.zeros(len(im_values), dtype=float)
-            hatch = "///" if system == "angle_mrf" else ""
-            for column, _, color in LOSS_STACK_COLUMNS:
+            for column, _, color, hatch in LOSS_STACK_COLUMNS:
                 values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values]) / 1000.0
                 ax.bar(
                     positions,
@@ -1276,22 +1289,18 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
                 )
                 bottom = bottom + values
         component_handles = [
-            Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=label)
-            for _, label, color in LOSS_STACK_COLUMNS
-        ]
-        system_handles = [
-            Patch(facecolor="white", edgecolor="#555555", label=_system_label("mrf")),
-            Patch(facecolor="white", edgecolor="#555555", hatch="///", label=_system_label("angle_mrf")),
+            Patch(facecolor=color, edgecolor=_darken(color, 0.50), hatch=hatch, label=label)
+            for _, label, color, hatch in LOSS_STACK_COLUMNS
         ]
         ax.set_xticks(x)
         ax.set_xticklabels([f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values])
         ax.set_xlabel(r"$S_a(T_1)$ (g)")
         ax.set_ylabel("Mean repair cost (kUSD)")
         _add_return_period_lines(ax, im_values)
-        fig.subplots_adjust(bottom=0.22, right=0.68)
+        fig.subplots_adjust(bottom=0.16, right=0.68, top=0.96)
         _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
-        _external_legend(ax, component_handles + system_handles + probability_handles)
-        _save(fig, out / "11_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
+        _external_legend(ax, component_handles + probability_handles)
+        _save(fig, out / "14_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
         _plot_mean_repair_time(config, base, systems, im_values, out)
         _plot_repair_cdf_by_system(config, base, systems, im_values, out)
         _plot_recovery_fraction_by_system(config, base, systems, im_values, out)
@@ -1315,7 +1324,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         ax.set_ylabel("Resilience index")
         ax.set_ylim(0.0, 1.02)
         ax.legend(frameon=False)
-        _save(fig, out / "16_resilience_index.pdf")
+        _save(fig, out / "19_resilience_index.pdf")
 
 
 def _plot_risk_exceedance(
@@ -1373,14 +1382,14 @@ def plot_risk(out: Path) -> None:
             colors = [_system_color(system) for system in base["system"]]
             ax.bar([_system_label(system) for system in base["system"]], base["mean_annual_loss_usd"] / 1000.0, color=colors)
             ax.set_ylabel("Mean annual loss (kUSD)")
-            _save(fig, out / "15_mean_annual_loss.pdf")
+            _save(fig, out / "18_mean_annual_loss.pdf")
     if cost_exc_path.exists():
         _plot_risk_exceedance(
             pd.read_csv(cost_exc_path),
             "repair_cost_threshold_usd",
             1000.0,
             "Repair cost threshold (kUSD)",
-            out / "13_repair_cost_exceedance.pdf",
+            out / "16_repair_cost_exceedance.pdf",
         )
     if time_exc_path.exists():
         _plot_risk_exceedance(
@@ -1388,7 +1397,7 @@ def plot_risk(out: Path) -> None:
             "repair_time_threshold_days",
             1.0,
             "Repair time threshold (days)",
-            out / "14_repair_time_exceedance.pdf",
+            out / "17_repair_time_exceedance.pdf",
         )
 
 

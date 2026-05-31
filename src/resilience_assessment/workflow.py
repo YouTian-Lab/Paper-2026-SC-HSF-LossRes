@@ -85,10 +85,16 @@ def run_design_level_response(config: StudyConfig) -> pd.DataFrame:
 
 
 def _angle_frame_period(periods_path: Path) -> float:
-    """读取角钢框架一阶周期，作为统一 IM 参考周期。"""
+    """读取优先参考体系的一阶周期，作为统一 IM 参考周期。"""
 
     periods = pd.read_csv(periods_path)
-    return float(periods.loc[periods["system"] == "angle_mrf", "T1_s"].iloc[0])
+    systems = set(periods["system"].astype(str))
+    for candidate in ("angle_mrf", "model_SC_angle_mrf"):
+        if candidate in systems:
+            return float(periods.loc[periods["system"] == candidate, "T1_s"].iloc[0])
+    if periods.empty:
+        raise ValueError("model_periods.csv 为空，无法确定参考周期。")
+    return float(periods.iloc[0]["T1_s"])
 
 
 def _load_ida_results() -> pd.DataFrame:

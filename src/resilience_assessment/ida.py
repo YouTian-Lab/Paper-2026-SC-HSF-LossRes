@@ -15,11 +15,12 @@ from MDOFModel.analysis import IDA_2D as mdof_ida_2d
 from MDOFModel.analysis import ReadRecord as mdof_read_record
 from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
-from .components import angle_rotation_edp_types
+from .components import angle_rotation_edp_types, sc_angle_rotation_edp_types
 from .config import StudyConfig
 from .models import model_angle_mrf as model_angle_mrf_original
+from .models import model_SC_angle_mrf as model_sc_angle_mrf_original
 from .models import model_mrf as model_mrf_original, model_mrf_imk
-from .models import opensees_common
+from .models import common_module_for_system, opensees_common
 from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
 from .utils import installed_package_version, project_root
 
@@ -36,21 +37,47 @@ def effective_model_variant(config: StudyConfig, system: str) -> str:
     因此其 IDA 缓存和临时目录也按 ``original`` 处理。
     """
 
-    if system == "angle_mrf":
+    if system in {"angle_mrf", "model_SC_angle_mrf"}:
         return "original"
     return config.model_variant
 
 
-def base_ida_schema(config: StudyConfig) -> str:
-    """返回普通 MRF 当前模型版本对应的 IDA EDP schema。"""
+def base_ida_schema(config: StudyConfig, system: str = "mrf") -> str:
+    """返回非角钢专属体系当前模型版本对应的 IDA EDP schema。"""
 
-    return f"standard_edp_ida2d_bidir_{effective_model_variant(config, 'mrf')}_v1"
+    return f"standard_edp_ida2d_bidir_{effective_model_variant(config, system)}_v1"
 
 
 def angle_ida_schema(config: StudyConfig) -> str:
     """返回 Angle-MRF 当前模型版本对应的 IDA EDP schema。"""
 
     return f"angle_rotation_pra8_ida2d_bidir_{effective_model_variant(config, 'angle_mrf')}_v1"
+
+
+def sc_angle_ida_schema(config: StudyConfig) -> str:
+    """返回 SC 外侧角钢节点当前模型版本对应的 IDA EDP schema。"""
+
+    return f"sc_outer_angle_pra4_ida2d_bidir_{effective_model_variant(config, 'model_SC_angle_mrf')}_v1"
+
+
+def _ida_schema_for_system(config: StudyConfig, system: str) -> str:
+    """返回指定体系当前应使用的 IDA EDP schema。"""
+
+    if system == "angle_mrf":
+        return angle_ida_schema(config)
+    if system == "model_SC_angle_mrf":
+        return sc_angle_ida_schema(config)
+    return base_ida_schema(config, system)
+
+
+def _rotation_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
+    """返回指定体系需要输出的角钢转角 EDP 子集。"""
+
+    if system == "angle_mrf":
+        return angle_rotation_edp_types(config)
+    if system == "model_SC_angle_mrf":
+        return sc_angle_rotation_edp_types(config)
+    return tuple()
 
 
 def compatible_ida_schemas(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -61,7 +88,9 @@ def compatible_ida_schemas(config: StudyConfig, system: str) -> tuple[str, ...]:
     因此允许直接复用；普通 MRF 的 ``imk`` 模型必须使用带 ``imk`` 后缀的新 schema。
     """
 
-    current = angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config)
+    current = _ida_schema_for_system(config, system)
+    if system == "model_SC_angle_mrf":
+        return (current,)
     if effective_model_variant(config, system) == "original":
         legacy = LEGACY_ANGLE_IDA_SCHEMA if system == "angle_mrf" else LEGACY_BASE_IDA_SCHEMA
         return (current, legacy)
@@ -115,10 +144,10 @@ def _angle_rotation_positions(config: StudyConfig) -> tuple[tuple[str, int, int]
     return tuple((edp, bay, side) for edp, (bay, side) in zip(edp_types, positions))
 
 
-def _angle_rotation_attrs(config: StudyConfig) -> dict[str, str]:
+def _rotation_edp_attrs(edp_types: tuple[str, ...]) -> dict[str, str]:
     """返回 MDOFModel wrapper 中自定义角钢转角 EDP 的属性名。"""
 
-    return {edp: f"PeakAngleRotationByStory{edp}" for edp in angle_rotation_edp_types(config)}
+    return {edp: f"PeakAngleRotationByStory{edp}" for edp in edp_types}
 
 
 @dataclass(frozen=True)
@@ -148,6 +177,12 @@ def _build_angle_mrf_original_for_mdof() -> None:
     opensees_common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
 
 
+def _build_sc_angle_for_mdof() -> None:
+    """建立 SC angle 模型，供 GeneralModelWrapper 反复调用。"""
+
+    model_sc_angle_mrf_original.build_model()
+
+
 def _build_mrf_imk_for_mdof() -> None:
     """建立 IMK 普通 MRF 模型，供 GeneralModelWrapper 反复调用。"""
 
@@ -159,6 +194,8 @@ def _build_func_for_system(config: StudyConfig, system: str):
 
     if system == "angle_mrf":
         return _build_angle_mrf_original_for_mdof
+    if system == "model_SC_angle_mrf":
+        return _build_sc_angle_for_mdof
     if config.model_variant == "original":
         return _build_mrf_original_for_mdof
     return _build_mrf_imk_for_mdof
@@ -183,6 +220,12 @@ def _angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int,
         )
         for edp, bay, side in _angle_rotation_positions(config)
     )
+
+
+def _sc_angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """返回 SC 外侧角钢节点按 EDP 分组后的零长度转角单元标签。"""
+
+    return model_sc_angle_mrf_original.sc_outer_angle_hinge_tags_by_edp(config.num_stories)
 
 
 @dataclass(frozen=True)
@@ -288,28 +331,51 @@ def _angle_edp_arrays(row: pd.Series, config: StudyConfig) -> dict[str, np.ndarr
     return arrays
 
 
-def _configure_angle_rotation_edp(wrapper: GeneralModelWrapper, config: StudyConfig) -> None:
-    """给角钢框架的 MDOFModel wrapper 增加自定义转角 EDP。
+def _configure_rotation_edp(
+    wrapper: GeneralModelWrapper,
+    config: StudyConfig,
+    edp_tags: tuple[tuple[str, tuple[int, ...]], ...],
+    edp_types: tuple[str, ...],
+) -> None:
+    """给 MDOFModel wrapper 增加指定角钢位点的自定义转角 EDP。"""
 
-    MDOFModel 0.8.0 支持在 ``GeneralModelWrapper`` 上注册自定义 recorder 和
-    后处理函数；这里把 4 跨左右梁端零长度转动铰分别汇总为 ``PRA1`` 至
-    ``PRA8``，每个 EDP 都包含 1--6 层的峰值绝对转角。
-    """
-
-    edp_tags = _angle_hinge_tags_by_edp(config)
     all_tags = _flatten_angle_hinge_tags(edp_tags)
-    edp_types = angle_rotation_edp_types(config)
-    edp_attrs = _angle_rotation_attrs(config)
+    edp_attrs = _rotation_edp_attrs(edp_types)
     wrapper.extra_recorder_setup = AngleRotationRecorderSetup(all_tags)
     wrapper.extra_post_process = AngleRotationPostProcess(config.num_stories, all_tags, edp_tags, edp_types, edp_attrs)
+
+
+def _configure_angle_rotation_edp(wrapper: GeneralModelWrapper, config: StudyConfig) -> None:
+    """给 Angle-MRF 的 wrapper 增加 PRA1--PRA8 自定义转角 EDP。"""
+
+    _configure_rotation_edp(wrapper, config, _angle_hinge_tags_by_edp(config), angle_rotation_edp_types(config))
+
+
+def _configure_sc_angle_rotation_edp(wrapper: GeneralModelWrapper, config: StudyConfig) -> None:
+    """给 SC 体系的 wrapper 增加外侧四个位点自定义转角 EDP。"""
+
+    _configure_rotation_edp(wrapper, config, _sc_angle_hinge_tags_by_edp(config), sc_angle_rotation_edp_types(config))
 
 
 def _extra_edp_for_system(system: str, config: StudyConfig) -> dict[str, str] | None:
     """返回传给 MDOFModel IDA 的自定义 EDP 配置。"""
 
-    if system == "angle_mrf":
-        return _angle_rotation_attrs(config)
-    return None
+    edp_types = _rotation_edp_types_for_system(config, system)
+    return _rotation_edp_attrs(edp_types) if edp_types else None
+
+
+def _wrapper_floor_nodes(config: StudyConfig, system: str) -> list[int]:
+    if system == "model_SC_angle_mrf":
+        common = common_module_for_system(system)
+        return common.floor_nodes(config.num_stories)
+    return [story * 100 + 3 for story in range(1, config.num_stories + 1)]
+
+
+def _wrapper_base_nodes(system: str) -> list[int]:
+    if system == "model_SC_angle_mrf":
+        common = common_module_for_system(system)
+        return common.base_nodes()
+    return [1, 2, 3, 4, 5]
 
 
 def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralModelWrapper:
@@ -328,8 +394,8 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
         可由 ``MDOFModel.analysis.IDA_2D.IDAAnalysis`` 直接操纵的模型对象。
     """
 
-    floor_nodes = [story * 100 + 3 for story in range(1, config.num_stories + 1)]
-    base_nodes = [1, 2, 3, 4, 5]
+    floor_nodes = _wrapper_floor_nodes(config, system)
+    base_nodes = _wrapper_base_nodes(system)
     build_func = _build_func_for_system(config, system)
     wrapper = GeneralModelWrapper(
         build_model_func=build_func,
@@ -350,6 +416,8 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
     )
     if system == "angle_mrf":
         _configure_angle_rotation_edp(wrapper, config)
+    elif system == "model_SC_angle_mrf":
+        _configure_sc_angle_rotation_edp(wrapper, config)
     return wrapper
 
 
@@ -639,8 +707,8 @@ def _normalize_mdof_ida(
         frame["source_backend"] = "MDOFModel.IDA_2D.IDAAnalysis"
     frame["mdofmodel_version"] = installed_package_version("MDOFModel")
     frame["collapse"] = (~frame["success"]) | (frame["max_pid"] >= config.loss.collapse_drift_ratio)
-    if system == "angle_mrf":
-        edp_types = angle_rotation_edp_types(config)
+    edp_types = _rotation_edp_types_for_system(config, system)
+    if edp_types:
         has_angle_edp = (
             all(f"{edp}_X" in frame.columns and f"{edp}_Y" in frame.columns for edp in edp_types)
             if _is_bidir_ida_frame(frame)
@@ -648,13 +716,13 @@ def _normalize_mdof_ida(
         )
         if has_angle_edp:
             frame["max_hinge_rotation"] = frame.apply(lambda row: _max_angle_rotation_from_row(row, config), axis=1)
-            frame["ida_edp_schema"] = angle_ida_schema(config)
+            frame["ida_edp_schema"] = _ida_schema_for_system(config, system)
         else:
             frame["max_hinge_rotation"] = np.nan
-            frame["ida_edp_schema"] = "missing_angle_rotation"
+            frame["ida_edp_schema"] = f"missing_{system}_angle_rotation"
     else:
         frame["max_hinge_rotation"] = 0.0
-        frame["ida_edp_schema"] = base_ida_schema(config)
+        frame["ida_edp_schema"] = base_ida_schema(config, system)
     return _add_story_columns(frame, config)
 
 
@@ -688,7 +756,7 @@ def _ida_raw_checkpoint_path(
     配置变化后误跳过旧工况。
     """
 
-    schema = schema_override or (angle_ida_schema(config) if system == "angle_mrf" else base_ida_schema(config))
+    schema = schema_override or _ida_schema_for_system(config, system)
     payload = {
         "backend": "MDOFModel.IDA_2D",
         "mdofmodel_version": installed_package_version("MDOFModel"),
@@ -699,7 +767,7 @@ def _ida_raw_checkpoint_path(
         "im_values_g": [round(float(value), 8) for value in im_values_g],
         "record_names": list(record_names),
         "ground_motion_source": config.ida_ground_motion_source,
-        "extra_edp": angle_rotation_edp_types(config) if system == "angle_mrf" else [],
+        "extra_edp": list(_rotation_edp_types_for_system(config, system)),
     }
     signature = hashlib.sha1(
         json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -761,9 +829,10 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
         return False
     if not _row_matches_mdofmodel_version(row):
         return False
-    if system != "angle_mrf":
+    edp_types = _rotation_edp_types_for_system(config, system)
+    if not edp_types:
         return True
-    for edp in angle_rotation_edp_types(config):
+    for edp in edp_types:
         if f"{edp}_X" not in row.index or f"{edp}_Y" not in row.index:
             return False
         rotation_x = _parse_mdof_array(row.get(f"{edp}_X"))
@@ -780,8 +849,8 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
 def _reusable_ida_case_index_from_frame(frame: pd.DataFrame, config: StudyConfig) -> pd.MultiIndex:
     """提取当前代码可复用的 IDA 工况索引。
 
-    两个体系都必须使用当前 IDA_2D 双向 schema；角钢 MRF 还必须包含当前 ``PRA1`` 至
-    ``PRA8`` 的 X/Y 双向转角 EDP，以避免继续使用旧的二维缓存或转角代理结果。
+    角钢体系必须使用当前 IDA_2D 双向 schema，并包含当前要求的 X/Y 双向转角 EDP，
+    以避免继续使用旧的二维缓存或转角代理结果。
     """
 
     if frame.empty or not {"system", "record", "IM_g"}.issubset(frame.columns):
@@ -908,10 +977,9 @@ def run_ida(
         final = final.loc[keep_current_schema].reset_index(drop=True)
     if "ida_edp_schema" not in final.columns:
         final["ida_edp_schema"] = ""
-    final.loc[
-        (final["system"].astype(str) != "angle_mrf") & (final["ida_edp_schema"].astype(str) == ""),
-        "ida_edp_schema",
-    ] = base_ida_schema(config)
+    for system in set(final["system"].astype(str)):
+        mask = (final["system"].astype(str) == system) & (final["ida_edp_schema"].astype(str) == "")
+        final.loc[mask, "ida_edp_schema"] = _ida_schema_for_system(config, system)
     if checkpoint_path is not None:
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         final.to_csv(checkpoint_path, index=False)

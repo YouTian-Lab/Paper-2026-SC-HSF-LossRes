@@ -18,6 +18,9 @@ from pelicun.assessment import DLCalculationAssessment
 from .config import StudyConfig
 
 
+SC_ANGLE_OUTER_EDP_TYPES = ("PRA1", "PRA2", "PRA7", "PRA8")
+
+
 def component_directions(config: StudyConfig) -> tuple[str, ...]:
     """返回构件数量清单中使用的需求方向编号。"""
 
@@ -41,6 +44,34 @@ def custom_angle_component_ids(config: StudyConfig) -> tuple[str, ...]:
 
     component_id = custom_angle_component_id(config)
     return tuple(f"{component_id}.{edp_type}" for edp_type in angle_rotation_edp_types(config))
+
+
+def _component_id_for_edp_type(config: StudyConfig, edp_type: str) -> str:
+    """返回指定角钢 EDP 对应的位置化构件 ID。"""
+
+    return f"{custom_angle_component_id(config)}.{str(edp_type)}"
+
+
+def component_ids_for_edp_types(config: StudyConfig, edp_types: tuple[str, ...]) -> tuple[str, ...]:
+    """返回指定角钢 EDP 子集对应的位置化构件 ID。"""
+
+    return tuple(_component_id_for_edp_type(config, edp_type) for edp_type in edp_types)
+
+
+def sc_angle_rotation_edp_types(config: StudyConfig) -> tuple[str, ...]:
+    """返回 SC 体系中需要计入损失的外侧角钢节点 EDP。"""
+
+    allowed = set(angle_rotation_edp_types(config))
+    missing = [edp_type for edp_type in SC_ANGLE_OUTER_EDP_TYPES if edp_type not in allowed]
+    if missing:
+        raise ValueError(f"SC 角钢节点缺少外侧 EDP 定义: {missing!r}")
+    return SC_ANGLE_OUTER_EDP_TYPES
+
+
+def sc_angle_component_ids(config: StudyConfig) -> tuple[str, ...]:
+    """返回 SC 体系外侧角钢节点的位置化构件 ID。"""
+
+    return component_ids_for_edp_types(config, sc_angle_rotation_edp_types(config))
 
 
 @dataclass(frozen=True)
@@ -174,15 +205,25 @@ def angle_components(config: StudyConfig) -> list[PelicunComponent]:
     梁端可更换角钢节点铰构件。
     """
 
-    components: list[PelicunComponent] = []
     edp_types = angle_rotation_edp_types(config)
     if len(edp_types) != int(config.custom_angle.hinge_positions_per_frame):
         raise ValueError("custom_angle.edp_types 数量必须等于 custom_angle.hinge_positions_per_frame。")
+    return angle_components_for_edp_types(config, edp_types)
+
+
+def angle_components_for_edp_types(config: StudyConfig, edp_types: tuple[str, ...]) -> list[PelicunComponent]:
+    """按指定角钢 EDP 子集生成位置化角钢构件。"""
+
+    components: list[PelicunComponent] = []
+    allowed = set(angle_rotation_edp_types(config))
+    invalid = [edp_type for edp_type in edp_types if edp_type not in allowed]
+    if invalid:
+        raise ValueError(f"未识别的角钢 EDP 类型: {invalid!r}")
     for direction in component_directions(config):
-        for component_id, edp_type in zip(custom_angle_component_ids(config), edp_types):
+        for edp_type in edp_types:
             components.append(
                 PelicunComponent(
-                    component_id,
+                    _component_id_for_edp_type(config, edp_type),
                     f"Replaceable angle beam-end hinge {edp_type}",
                     "replaceable_angle",
                     "ea",
@@ -194,6 +235,12 @@ def angle_components(config: StudyConfig) -> list[PelicunComponent]:
                 )
             )
     return components
+
+
+def sc_angle_components(config: StudyConfig) -> list[PelicunComponent]:
+    """返回 SC 体系中仅外侧两跨角钢节点的构件清单。"""
+
+    return angle_components_for_edp_types(config, sc_angle_rotation_edp_types(config))
 
 
 def custom_angle_total_quantity(config: StudyConfig) -> float:
@@ -214,6 +261,11 @@ def component_inventory(config: StudyConfig, system: str) -> list[PelicunCompone
         return [
             *column_base_components(config),
             *angle_components(config),
+        ]
+    if system == "model_SC_angle_mrf":
+        return [
+            *column_base_components(config),
+            *sc_angle_components(config),
         ]
     return standard_components(config)
 
@@ -274,6 +326,22 @@ def custom_angle_components_for_mdof(
     表示同一方向各榀框架中相同梁端位置的角钢节点铰构件数量。
     """
 
+    return custom_angle_components_for_mdof_edp_types(
+        config,
+        angle_rotation_edp_types(config),
+        angle_cost_factor=angle_cost_factor,
+        angle_time_factor=angle_time_factor,
+    )
+
+
+def custom_angle_components_for_mdof_edp_types(
+    config: StudyConfig,
+    edp_types_subset: tuple[str, ...],
+    angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
+) -> pd.DataFrame:
+    """按指定角钢 EDP 子集生成 MDOFModel 需要的自定义构件表。"""
+
     cmp_ids: list[str] = []
     edp_types: list[str] = []
     locs: list[str] = []
@@ -289,7 +357,7 @@ def custom_angle_components_for_mdof(
     demand_offset: list[int] = []
     demand_directional: list[int] = []
 
-    for component in angle_components(config):
+    for component in angle_components_for_edp_types(config, edp_types_subset):
         model = custom_angle_model(
             config,
             angle_cost_factor=angle_cost_factor,
@@ -328,6 +396,21 @@ def custom_angle_components_for_mdof(
         unit_list=units,
         demand_offset=demand_offset,
         demand_directional=demand_directional,
+    )
+
+
+def sc_angle_components_for_mdof(
+    config: StudyConfig,
+    angle_cost_factor: float = 1.0,
+    angle_time_factor: float = 1.0,
+) -> pd.DataFrame:
+    """生成 SC 体系外侧角钢节点的自定义构件表。"""
+
+    return custom_angle_components_for_mdof_edp_types(
+        config,
+        sc_angle_rotation_edp_types(config),
+        angle_cost_factor=angle_cost_factor,
+        angle_time_factor=angle_time_factor,
     )
 
 

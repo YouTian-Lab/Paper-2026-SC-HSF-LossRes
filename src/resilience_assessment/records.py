@@ -29,10 +29,22 @@ def ground_motion_root(config: StudyConfig, system: str) -> Path:
     config:
         研究配置。
     system:
-        结构体系名称，通常为 ``mrf`` 或 ``angle_mrf``。
+        结构体系名称。若该体系没有独立记录目录，则回退到兼容体系目录。
     """
 
-    return project_root() / config.ground_motion_dir / system
+    root = project_root() / config.ground_motion_dir
+    preferred = root / system
+    if preferred.exists():
+        return preferred
+
+    fallback_systems = {
+        "model_SC_angle_mrf": ("angle_mrf", "mrf"),
+    }
+    for fallback in fallback_systems.get(system, ()): 
+        candidate = root / fallback
+        if candidate.exists():
+            return candidate
+    return preferred
 
 
 def select_seed_records(
