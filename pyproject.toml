@@ -13,7 +13,7 @@ dependencies = [
   "matplotlib",
   "scipy",
   "openseespy",
-  "MDOFModel==0.8.0",
+  "MDOFModel==0.8.1",
   "normqtypact==0.2.0",
   "pelicun>=3.3",
   "tqdm",

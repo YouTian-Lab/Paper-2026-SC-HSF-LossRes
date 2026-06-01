@@ -28,6 +28,7 @@ from .utils import installed_package_version, project_root
 G_FACTOR = 9800.0
 LEGACY_BASE_IDA_SCHEMA = "standard_edp_ida2d_bidir_v1"
 LEGACY_ANGLE_IDA_SCHEMA = "angle_rotation_pra8_ida2d_bidir_v1"
+SC_IDA_RETRY_DELTA_T_VALUES = (0.005, 0.0025)
 
 
 def effective_model_variant(config: StudyConfig, system: str) -> str:
@@ -421,6 +422,71 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
     return wrapper
 
 
+def _retry_failed_sc_ida_rows(
+    raw: pd.DataFrame,
+    config: StudyConfig,
+    system: str,
+    period_ref_s: float,
+) -> pd.DataFrame:
+    """对 SC 结构中未收敛的 IDA 点使用更小步长重算。
+
+    自复位体系含有缝隙、摩擦和预应力等强非线性机制。FEMA P-695 中部分记录原始
+    步长为 0.02 s，直接作为 Newmark 分析步长时容易在强脉冲处出现数值不收敛，
+    MDOFModel 会把该点标记为 ``Iffinish=False``。这里仅对这些失败点做小步长
+    复算，避免把纯数值失败直接计入倒塌概率。
+    """
+
+    if system != "model_SC_angle_mrf" or raw.empty:
+        return raw
+
+    retried = raw.copy()
+    if "ida_retry_delta_t" not in retried.columns:
+        retried["ida_retry_delta_t"] = ""
+
+    failed_indices = [index for index, row in retried.iterrows() if not _mdof_row_finished(row)]
+    if not failed_indices:
+        return retried
+
+    extra_edp = _extra_edp_for_system(system, config)
+    print(f"[IDA_2D] {system}: retry {len(failed_indices)} non-converged case(s) with smaller DeltaT", flush=True)
+    for index in failed_indices:
+        original_row = retried.loc[index].copy()
+        record_x = str(original_row.get("EQRecord_X", original_row.get("EQRecord")))
+        record_y_value = original_row.get("EQRecord_Y", None)
+        record_y = None if pd.isna(record_y_value) else str(record_y_value)
+        im_value = float(original_row["IM"])
+
+        replacement: pd.Series | None = None
+        for retry_delta_t in SC_IDA_RETRY_DELTA_T_VALUES:
+            wrapper = create_general_model_wrapper(config, system)
+            retry = mdof_ida_2d.IDA_1record(
+                wrapper,
+                [im_value],
+                record_x,
+                period_ref_s,
+                record_y,
+                DeltaT=retry_delta_t,
+                ExtraEDP=extra_edp,
+            )
+            if retry.empty:
+                continue
+            replacement = retry.iloc[0].copy()
+            replacement["ida_retry_delta_t"] = _ida_analysis_delta_t_signature(retry_delta_t)
+            if _mdof_row_finished(replacement):
+                break
+
+        if replacement is None:
+            continue
+        for column in replacement.index:
+            if column not in retried.columns:
+                retried[column] = np.nan
+        for column in retried.columns:
+            if column in replacement.index:
+                retried.at[index, column] = replacement[column]
+
+    return retried
+
+
 def _write_mdof_record(record: GroundMotion, target_base_path: Path) -> None:
     """把项目内 CSV 地震动写成 MDOFModel 可读取的两列 TXT 文件。"""
 
@@ -542,6 +608,28 @@ def _array_envelope(value_x: object, value_y: object) -> np.ndarray:
     envelope[: array_x.size] = np.maximum(envelope[: array_x.size], array_x)
     envelope[: array_y.size] = np.maximum(envelope[: array_y.size], array_y)
     return envelope
+
+
+def _bool_like(value: object) -> bool:
+    """把 MDOFModel 或 CSV 中的布尔字段统一转换为 bool。"""
+
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    if value is None:
+        return False
+    return bool(value)
+
+
+def _mdof_row_finished(row: pd.Series) -> bool:
+    """判断一行 MDOFModel IDA 原始结果是否两个方向都完成。"""
+
+    if not _bool_like(row.get("Iffinish", False)):
+        return False
+    if {"Iffinish_X", "Iffinish_Y"}.issubset(row.index):
+        return _bool_like(row.get("Iffinish_X", False)) and _bool_like(row.get("Iffinish_Y", False))
+    return True
 
 
 def _is_bidir_ida_frame(frame: pd.DataFrame) -> bool:
@@ -823,6 +911,10 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     system = str(row.get("system", ""))
     if not {"EQRecord_X", "EQRecord_Y", "MaxDrift_X", "MaxDrift_Y"}.issubset(row.index):
         return False
+    if system == "model_SC_angle_mrf" and not _mdof_row_finished(row):
+        retry_delta_t = row.get("ida_retry_delta_t", "")
+        if pd.isna(retry_delta_t) or str(retry_delta_t).strip() == "":
+            return False
     if str(row.get("ida_edp_schema", "")) not in compatible_ida_schemas(config, system):
         return False
     if not _row_matches_ida_analysis_delta_t(row, config):
@@ -958,6 +1050,8 @@ def run_ida(
             output_csv=raw_checkpoint,
             restart=restart,
         )
+        raw = _retry_failed_sc_ida_rows(raw, config, system, period_ref_s)
+        raw.to_csv(raw_checkpoint, index=False, encoding="utf-8-sig")
         frames.append(
             _normalize_mdof_ida(
                 raw,

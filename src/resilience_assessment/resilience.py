@@ -34,6 +34,9 @@ def summarize_resilience(config: StudyConfig, loss: pd.DataFrame) -> pd.DataFram
 
     if loss.empty:
         return pd.DataFrame()
+    loss = loss[loss["system"].astype(str).isin(config.systems)].copy()
+    if loss.empty:
+        return pd.DataFrame()
     group_cols = ["system", "IM_g", "angle_cost_factor", "angle_time_factor"]
     rows = []
     for keys, group in loss.groupby(group_cols, dropna=False):

@@ -37,6 +37,14 @@ def _stage(message: str) -> None:
     print(f"[workflow] {message}", flush=True)
 
 
+def _filter_current_systems(config: StudyConfig, frame: pd.DataFrame) -> pd.DataFrame:
+    """按当前配置过滤结构体系，避免复用旧结果时把已移除结构带入后续分析。"""
+
+    if frame.empty or "system" not in frame.columns:
+        return frame
+    return frame[frame["system"].astype(str).isin(config.systems)].copy()
+
+
 def load_default_config() -> StudyConfig:
     """读取默认研究配置，并创建项目运行所需目录。"""
 
@@ -84,14 +92,18 @@ def run_design_level_response(config: StudyConfig) -> pd.DataFrame:
     return response
 
 
-def _angle_frame_period(periods_path: Path) -> float:
+def _angle_frame_period(config: StudyConfig, periods_path: Path) -> float:
     """读取优先参考体系的一阶周期，作为统一 IM 参考周期。"""
 
     periods = pd.read_csv(periods_path)
     systems = set(periods["system"].astype(str))
-    for candidate in ("angle_mrf", "model_SC_angle_mrf"):
-        if candidate in systems:
+    configured_systems = [system for system in config.systems if system in systems]
+    for candidate in ("model_SC_angle_mrf", "angle_mrf"):
+        if candidate in configured_systems:
             return float(periods.loc[periods["system"] == candidate, "T1_s"].iloc[0])
+    if configured_systems:
+        system = configured_systems[0]
+        return float(periods.loc[periods["system"] == system, "T1_s"].iloc[0])
     if periods.empty:
         raise ValueError("model_periods.csv 为空，无法确定参考周期。")
     return float(periods.iloc[0]["T1_s"])
@@ -123,13 +135,13 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
 
     if not force_recompute and ida_results_are_complete(config, ida_path):
         _stage("IDA：已有结果完整，直接复用")
-        return pd.read_csv(ida_path)
+        return _filter_current_systems(config, pd.read_csv(ida_path))
 
     if force_recompute and ida_path.exists():
         _stage("IDA：强制重算，删除旧结果")
         ida_path.unlink()
 
-    period_ref = _angle_frame_period(periods_path)
+    period_ref = _angle_frame_period(config, periods_path)
     _stage(
         f"IDA_2D：开始计算双向记录对，参考周期 T1 = {period_ref:.3f} s，"
         f"分析步长 DeltaT = {config.ida_analysis_delta_t}"
@@ -172,7 +184,7 @@ def run_hazard_stage(config: StudyConfig) -> pd.DataFrame:
     if not periods_path.exists():
         _stage("危险性分析前未找到周期结果，先运行模型校核")
         check_models(config)
-    period_ref = _angle_frame_period(periods_path)
+    period_ref = _angle_frame_period(config, periods_path)
     _stage(f"危险性分析：拟合曲线，参考周期 T1 = {period_ref:.3f} s")
     hazard = build_hazard_curve(config, period_ref_s=period_ref)
     write_hazard_outputs(hazard, root / "results")
@@ -198,10 +210,10 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
 
     root = project_root()
     loss_path = root / "results" / "loss_results.csv"
-    ida = _load_ida_results()
+    ida = _filter_current_systems(config, _load_ida_results())
     if not force_recompute and loss_results_are_complete(config, ida, loss_path):
         _stage("损失评估：已有结果完整，直接复用")
-        return pd.read_csv(loss_path)
+        return reusable_loss_results(config, ida, loss_path)
     if force_recompute and loss_path.exists():
         _stage("损失评估：强制重算，删除旧结果")
         loss_path.unlink()
@@ -236,7 +248,7 @@ def run_resilience_stage(config: StudyConfig) -> pd.DataFrame:
     if not loss_path.exists():
         raise FileNotFoundError("请先完成损失评估，再进行韧性评估。")
     _stage("韧性评估：开始")
-    loss = pd.read_csv(loss_path)
+    loss = _filter_current_systems(config, pd.read_csv(loss_path))
     resilience = run_resilience_assessment(config, loss)
     resilience.to_csv(root / "results" / "resilience_results.csv", index=False)
     _stage("韧性评估：完成")
@@ -255,7 +267,8 @@ def run_risk_stage(config: StudyConfig) -> tuple[pd.DataFrame, pd.DataFrame, pd.
         _stage("年化风险：未找到危险性曲线，跳过")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     _stage("年化风险：开始")
-    result = build_risk_outputs(pd.read_csv(loss_path), pd.read_csv(hazard_path), root / "results")
+    loss = _filter_current_systems(config, pd.read_csv(loss_path))
+    result = build_risk_outputs(loss, pd.read_csv(hazard_path), root / "results")
     _stage("年化风险：完成")
     return result
 

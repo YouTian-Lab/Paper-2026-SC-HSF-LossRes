@@ -115,6 +115,9 @@ LEGACY_FIGURE_NAMES = {
     "6_ida_curves.pdf",
     "7_ida_curves_mrf.pdf",
     "8_ida_curves_angle_mrf.pdf",
+    "11_ida_curves_angle_mrf.pdf",
+    "2_model_angle_mrf.pdf",
+    "5_mode_shape_angle_mrf.pdf",
     "9_hazard_curve.pdf",
     "10_mean_repair_cost.pdf",
     "11_mean_repair_time.pdf",
@@ -147,6 +150,9 @@ LEGACY_FIGURE_NAMES = {
     "24_drift_profile_SLE.pdf",
     "24_drift_profile_DBE.pdf",
     "24_drift_profile_MCE.pdf",
+    "24_repair_cost_time_cdf_angle_mrf.pdf",
+    "27_recovery_fraction_angle_mrf.pdf",
+    "30_story_repair_cost_breakdown_angle_mrf.pdf",
 }
 
 
@@ -328,6 +334,21 @@ def _remove_legacy_generated_figures(out: Path) -> None:
             path.unlink()
 
 
+def _configured_systems(config: StudyConfig, values: pd.Series | list[str] | set[str]) -> list[str]:
+    """按当前配置顺序返回参与分析和绘图的结构体系，避免旧结果重新混入图件。"""
+
+    available = {str(value) for value in values}
+    return [system for system in config.systems if system in available]
+
+
+def _filter_configured_systems(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame:
+    """按当前配置过滤结果表中的结构体系；没有 system 列时原样返回。"""
+
+    if frame.empty or "system" not in frame.columns:
+        return frame
+    return frame[frame["system"].astype(str).isin(config.systems)].copy()
+
+
 def _prepare_ida_data(ida: pd.DataFrame) -> pd.DataFrame:
     """清理 IDA 绘图所需列，避免空值影响曲线绘制。"""
 
@@ -380,11 +401,12 @@ def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
     ax.set_xlim(0.0, 20)
 
 
-def plot_ida(ida: pd.DataFrame, out: Path) -> None:
+def plot_ida(config: StudyConfig, ida: pd.DataFrame, out: Path) -> None:
     """绘制 IDA 总对比曲线，并为各结构体系分别输出单独图件。"""
 
     _style()
     ida = _prepare_ida_data(ida)
+    ida = _filter_configured_systems(ida, config)
     if ida.empty:
         fig, ax = _subplots()
         ax.text(0.5, 0.5, "No IDA data", ha="center", va="center", transform=ax.transAxes)
@@ -393,13 +415,16 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
         return
 
     fig, ax = _subplots()
-    for system, group in ida.groupby("system"):
+    systems = _configured_systems(config, ida["system"])
+    for system in systems:
+        group = ida[ida["system"].astype(str) == system]
         _draw_ida_system(ax, group, system)
     _format_ida_axes(ax, ida)
     ax.legend(loc="best")
     _save(fig, out / "9_ida_curves.pdf")
 
-    for system, group in ida.groupby("system"):
+    for system in systems:
+        group = ida[ida["system"].astype(str) == system]
         fig, ax = _subplots()
         _draw_ida_system(ax, group, system, show_label=False)
         _format_ida_axes(ax, group)
@@ -408,16 +433,18 @@ def plot_ida(ida: pd.DataFrame, out: Path) -> None:
         _save(fig, out / f"{order}_ida_curves_{system}.pdf")
 
 
-def _positive_annual_frequencies(frame: pd.DataFrame) -> np.ndarray:
+def _positive_annual_frequencies(frame: pd.DataFrame, config: StudyConfig | None = None) -> np.ndarray:
     """提取结果表中的正年超越频率，用于统一纵轴范围。"""
 
     if frame.empty or "annual_frequency" not in frame.columns:
         return np.array([], dtype=float)
+    if config is not None:
+        frame = _filter_configured_systems(frame, config)
     values = frame["annual_frequency"].astype(float).to_numpy()
     return values[np.isfinite(values) & (values > 0.0)]
 
 
-def _shared_annual_frequency_limits() -> tuple[float, float]:
+def _shared_annual_frequency_limits(config: StudyConfig | None = None) -> tuple[float, float]:
     """返回危险性曲线和风险超越曲线共用的年超越频率纵轴范围。"""
 
     root = project_root()
@@ -431,7 +458,7 @@ def _shared_annual_frequency_limits() -> tuple[float, float]:
         if not path.exists():
             continue
         try:
-            values.append(_positive_annual_frequencies(pd.read_csv(path)))
+            values.append(_positive_annual_frequencies(pd.read_csv(path), config))
         except Exception:
             continue
     positive = np.concatenate(values) if values else np.array([], dtype=float)
@@ -445,15 +472,15 @@ def _shared_annual_frequency_limits() -> tuple[float, float]:
     return float(lower), float(upper)
 
 
-def _format_annual_frequency_axis(ax: plt.Axes) -> None:
+def _format_annual_frequency_axis(ax: plt.Axes, config: StudyConfig | None = None) -> None:
     """把年超越频率纵轴设为统一的对数范围。"""
 
     ax.set_yscale("log")
-    ax.set_ylim(*_shared_annual_frequency_limits())
+    ax.set_ylim(*_shared_annual_frequency_limits(config))
     ax.set_ylabel("Annual frequency of exceedance")
 
 
-def plot_hazard(out: Path) -> None:
+def plot_hazard(config: StudyConfig, out: Path) -> None:
     """绘制地震危险性曲线。"""
 
     curve_path = project_root() / "results" / "hazard_curve.csv"
@@ -475,7 +502,7 @@ def plot_hazard(out: Path) -> None:
         zorder=3,
     )
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
-    _format_annual_frequency_axis(ax)
+    _format_annual_frequency_axis(ax, config)
     _save(fig, out / "13_hazard_curve.pdf")
 
 
@@ -680,15 +707,17 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
     return params
 
 
-def _fit_irreparable_fragility(loss: pd.DataFrame, out: Path) -> pd.DataFrame:
+def _fit_irreparable_fragility(config: StudyConfig, loss: pd.DataFrame, out: Path) -> pd.DataFrame:
     """由损失样本中不可修复概率拟合对数正态 CDF 参数表。"""
 
     columns = ["system", "median_g", "logstd", "source"]
     base = loss[loss["angle_cost_factor"] == 1.0]
     if "angle_time_factor" in base.columns:
         base = base[base["angle_time_factor"] == 1.0]
+    base = _filter_configured_systems(base, config)
     rows = []
-    for system, group in base.groupby("system"):
+    for system in _configured_systems(config, base["system"]):
+        group = base[base["system"].astype(str) == system]
         grouped = group.groupby("IM_g").agg(
             event_count=("irreparable", "sum"),
             sample_count=("irreparable", "size"),
@@ -741,7 +770,7 @@ def _add_probability_cdf_curves(
     sa_grid = np.linspace(min_sa, max_sa, 240)
     x_grid = [_bar_axis_position(sa, im_values) for sa in sa_grid]
     collapse_params = _load_or_fit_collapse_fragility(config, out)
-    irreparable_params = _fit_irreparable_fragility(loss, out)
+    irreparable_params = _fit_irreparable_fragility(config, loss, out)
     has_collapse_curve = False
     has_irreparable_curve = False
 
@@ -1401,12 +1430,17 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
 
     _style()
     if not loss.empty:
-        fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
         base = loss[loss["angle_cost_factor"] == 1.0]
         if "angle_time_factor" in base.columns:
             base = base[base["angle_time_factor"] == 1.0]
+        base = _filter_configured_systems(base, config)
+        if base.empty:
+            return
         im_values = sorted(base["IM_g"].astype(float).unique())
-        systems = [system for system in ("mrf", "angle_mrf", "model_SC_angle_mrf") if system in set(base["system"])]
+        systems = _configured_systems(config, base["system"])
+        if not systems:
+            return
+        fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
         x = np.arange(len(im_values), dtype=float)
         width, offsets = _grouped_bar_layout(len(systems))
         summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
@@ -1460,7 +1494,9 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
         base = resilience[resilience["angle_cost_factor"] == 1.0]
         if "angle_time_factor" in base.columns:
             base = base[base["angle_time_factor"] == 1.0]
-        for system, group in base.groupby("system"):
+        base = _filter_configured_systems(base, config)
+        for system in _configured_systems(config, base["system"]):
+            group = base[base["system"].astype(str) == system]
             group = group.sort_values("IM_g")
             ax.plot(
                 group["IM_g"],
@@ -1478,6 +1514,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
 
 
 def _plot_risk_exceedance(
+    config: StudyConfig,
     frame: pd.DataFrame,
     threshold_column: str,
     threshold_scale: float,
@@ -1492,12 +1529,14 @@ def _plot_risk_exceedance(
     base = frame[frame["angle_cost_factor"] == 1.0]
     if "angle_time_factor" in base.columns:
         base = base[base["angle_time_factor"] == 1.0]
+    base = _filter_configured_systems(base, config)
     if base.empty:
         return
 
     _style()
     fig, ax = _subplots()
-    for system, group in base.groupby("system"):
+    for system in _configured_systems(config, base["system"]):
+        group = base[base["system"].astype(str) == system]
         group = group.sort_values(threshold_column)
         positive = group[group["annual_frequency"].astype(float) > 0.0]
         if positive.empty:
@@ -1512,12 +1551,12 @@ def _plot_risk_exceedance(
         )
     ax.set_xlabel(xlabel)
     ax.set_xlim(left=0.0)
-    _format_annual_frequency_axis(ax)
+    _format_annual_frequency_axis(ax, config)
     ax.legend(loc="best")
     _save(fig, output_path)
 
 
-def plot_risk(out: Path) -> None:
+def plot_risk(config: StudyConfig, out: Path) -> None:
     """绘制年均损失、维修费用和维修时间年超越频率图。"""
 
     risk_path = project_root() / "results" / "risk_summary.csv"
@@ -1528,7 +1567,10 @@ def plot_risk(out: Path) -> None:
         base = risk[risk["angle_cost_factor"] == 1.0]
         if "angle_time_factor" in base.columns:
             base = base[base["angle_time_factor"] == 1.0]
+        base = _filter_configured_systems(base, config)
         if not base.empty:
+            systems = _configured_systems(config, base["system"])
+            base = base.set_index("system").loc[systems].reset_index()
             _style()
             fig, ax = _subplots()
             colors = [_system_color(system) for system in base["system"]]
@@ -1544,6 +1586,7 @@ def plot_risk(out: Path) -> None:
             _save(fig, out / "18_mean_annual_loss.pdf")
     if cost_exc_path.exists():
         _plot_risk_exceedance(
+            config,
             pd.read_csv(cost_exc_path),
             "repair_cost_threshold_usd",
             1000.0,
@@ -1552,6 +1595,7 @@ def plot_risk(out: Path) -> None:
         )
     if time_exc_path.exists():
         _plot_risk_exceedance(
+            config,
             pd.read_csv(time_exc_path),
             "repair_time_threshold_days",
             1.0,
@@ -1566,10 +1610,14 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
     story_cols = [f"pid_story_{i}" for i in range(1, config.num_stories + 1)]
     if response.empty or not set(story_cols).issubset(response.columns):
         return
+    response = _filter_configured_systems(response, config)
+    if response.empty:
+        return
     _style()
     for level, level_data in response.groupby("level"):
         fig, ax = _subplots()
-        for system, group in level_data.groupby("system"):
+        for system in _configured_systems(config, level_data["system"]):
+            group = level_data[level_data["system"].astype(str) == system]
             mean = group[story_cols].mean().to_numpy() * 100.0
             y = np.arange(1, config.num_stories + 1)
             ax.plot(
@@ -1609,8 +1657,8 @@ def create_all_figures(config: StudyConfig) -> None:
     loss_path = root / "results" / "loss_results.csv"
     resilience_path = root / "results" / "resilience_results.csv"
     if ida_path.exists():
-        plot_ida(pd.read_csv(ida_path), out)
-    plot_hazard(out)
+        plot_ida(config, pd.read_csv(ida_path), out)
+    plot_hazard(config, out)
     if loss_path.exists() and resilience_path.exists():
         plot_loss(config, pd.read_csv(loss_path), pd.read_csv(resilience_path), out)
-    plot_risk(out)
+    plot_risk(config, out)

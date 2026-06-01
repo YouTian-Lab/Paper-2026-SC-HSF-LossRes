@@ -21,25 +21,25 @@ from resilience_assessment.utils import project_root
 # 只测试一条记录对；MDOFModel 默认 FEMA P-695 列表第一条为 RSN68 双向记录对。
 TEST_RECORD_COUNT = 1
 
-# 选取少量关键 IM 点，包含当前结果中 Angle-MRF 出现极端响应的 0.8g。
+# 选取少量关键 IM 点，包含当前结果中自复位角钢体系出现极端响应的 0.8g。
 TEST_IM_VALUES_G = [0.04, 0.2, 0.4, 0.5, 0.8]
 
-# 同时测试两个体系，便于确认异常是否只出现在 Angle-MRF。
-TEST_SYSTEMS = ["mrf", "angle_mrf"]
+# 同时测试两个体系，便于确认异常是否只出现在自复位角钢体系。
+TEST_SYSTEMS = ["mrf", "model_SC_angle_mrf"]
 
 # 对比地震动原始步长和固定 0.2s 步长。
 TEST_DELTA_T_VALUES = ["AsInRecord", 0.2]
 
 
 def _reference_period_s(config: StudyConfig) -> float:
-    """读取 Angle-MRF 一阶周期作为 IDA 参考周期。"""
+    """读取自复位角钢体系一阶周期作为 IDA 参考周期。"""
 
     root = project_root()
     periods_path = root / "results" / "model_periods.csv"
     if not periods_path.exists():
         workflow.check_models(config)
     periods = pd.read_csv(periods_path)
-    return float(periods.loc[periods["system"] == "angle_mrf", "T1_s"].iloc[0])
+    return float(periods.loc[periods["system"] == "model_SC_angle_mrf", "T1_s"].iloc[0])
 
 
 def _test_config(config: StudyConfig, delta_t: float | str) -> StudyConfig:

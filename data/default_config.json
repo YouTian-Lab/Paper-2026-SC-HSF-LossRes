@@ -1,7 +1,7 @@
 {
   "num_stories": 6,
   "story_heights_mm": [5000, 4000, 4000, 4000, 4000, 4000],
-  "systems": ["mrf", "angle_mrf", "model_SC_angle_mrf"],
+  "systems": ["mrf", "model_SC_angle_mrf"],
   "model_variant": "imk",
   "levels": ["SLE", "DBE", "MCE"],
   "ground_motion_dir": "data/ground_motions",

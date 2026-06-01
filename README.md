@@ -45,13 +45,13 @@ conda activate .\.venv
 
 默认 IDA 规模由 `data/default_config.json` 控制，目前使用 MDOFModel 内置 FEMA P-695 默认远场记录，不限制记录数量；当前 `.venv` 中该默认集为 22 条记录，并使用全部配置的 `Sa(T1)` 强度点。SLE/DBE/MCE 三水准非线性时程分析保留为可选函数，不再是损失/韧性主流程的必要步骤。
 
-默认配置现在包含 3 个结构体系：`mrf`、`angle_mrf` 和 `model_SC_angle_mrf`。其中
-`model_SC_angle_mrf` 对应 `6C-4.21-D/1Model.tcl` 转换得到的 OpenSeesPy 模型。
+默认配置现在只对比 2 个结构体系：`mrf` 和 `model_SC_angle_mrf`。其中
+`model_SC_angle_mrf` 对应 `6C-4.21-D/1Model.tcl` 转换得到的 OpenSeesPy 模型；`angle_mrf`
+模型文件仍保留，但不再进入默认分析和绘图流程。
 如果 `data/ground_motions/model_SC_angle_mrf/` 不存在，程序会自动回退复用
 `angle_mrf`（再不行则 `mrf`）的记录目录。
 
-当前损失评估对 `angle_mrf` 仍启用完整的 `PRA1`--`PRA8` 与 `CUSTOM.REPLACEABLE_ANGLE`
-自定义构件。`model_SC_angle_mrf` 则只把最左、最右两跨外侧 4 个角钢节点映射为
+当前默认损失评估中，`model_SC_angle_mrf` 只把最左、最右两跨外侧 4 个角钢节点映射为
 `CUSTOM.REPLACEABLE_ANGLE.PRA1`、`PRA2`、`PRA7`、`PRA8`；第 2、3 跨的 SC 节点当前
 仍忽略，不建立独立构件损失。普通钢节点 `B.10.35.021` 与 `B.10.35.031` 不再用于 SC 体系。
 
@@ -66,7 +66,7 @@ conda activate .\.venv
 只测试 MDOFModel IDA 后端：
 
 ```powershell
-.\.venv\python.exe -c "from resilience_assessment import workflow; from resilience_assessment.ida import run_ida; cfg=workflow.load_default_config(); periods=workflow.check_models(cfg); p=float(periods.loc[periods['system']=='angle_mrf','T1_s'].iloc[0]); print(run_ida(cfg,p,[0.05],max_records=1)[['system','IM_g','success','max_pid']])"
+.\.venv\python.exe -c "from resilience_assessment import workflow; from resilience_assessment.ida import run_ida; cfg=workflow.load_default_config(); periods=workflow.check_models(cfg); p=float(periods.loc[periods['system']=='model_SC_angle_mrf','T1_s'].iloc[0]); print(run_ida(cfg,p,[0.05],max_records=1)[['system','IM_g','success','max_pid']])"
 ```
 
 ## 基于 OSMG 的 IMK 节点辅助模块

@@ -34,12 +34,17 @@ def build_hazard_curve(config: StudyConfig, period_ref_s: float | None = None) -
         if periods_path.exists():
             periods = pd.read_csv(periods_path)
             systems = set(periods["system"].astype(str))
-            for candidate in ("angle_mrf", "model_SC_angle_mrf"):
-                if candidate in systems:
+            configured_systems = [system for system in config.systems if system in systems]
+            for candidate in ("model_SC_angle_mrf", "angle_mrf"):
+                if candidate in configured_systems:
                     period_ref_s = float(periods.loc[periods["system"] == candidate, "T1_s"].iloc[0])
                     break
             else:
-                period_ref_s = float(periods.iloc[0]["T1_s"]) if not periods.empty else 1.2332
+                if configured_systems:
+                    system = configured_systems[0]
+                    period_ref_s = float(periods.loc[periods["system"] == system, "T1_s"].iloc[0])
+                else:
+                    period_ref_s = float(periods.iloc[0]["T1_s"]) if not periods.empty else 1.2332
         else:
             period_ref_s = 1.2332
 
