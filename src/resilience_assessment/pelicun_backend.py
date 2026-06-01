@@ -22,6 +22,8 @@ from .components import (
 from .config import StudyConfig
 from .utils import project_root
 
+IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
+
 
 def _clean_float(value: object, default: float = 0.0) -> float:
     """把结果表中的数值安全转换为非负浮点数。"""
@@ -35,12 +37,21 @@ def _clean_float(value: object, default: float = 0.0) -> float:
     return max(default, number)
 
 
-def _is_replacement_case(config: StudyConfig, row: pd.Series) -> tuple[bool, bool]:
+def _is_replacement_case(
+    config: StudyConfig,
+    row: pd.Series,
+    irreparable_residual_drift_ratio: float | None = None,
+) -> tuple[bool, bool]:
     """判断单条 IDA 结果是否进入倒塌或不可修复替换状态。"""
 
+    irreparable_limit = (
+        config.loss.irreparable_residual_drift_ratio
+        if irreparable_residual_drift_ratio is None
+        else float(irreparable_residual_drift_ratio)
+    )
     analysis_failed = not bool(row.get("success", True))
     collapse = analysis_failed or bool(row.get("collapse", False)) or _clean_float(row.get("max_pid")) >= config.loss.collapse_drift_ratio
-    irreparable = _clean_float(row.get("max_ridr")) >= config.loss.irreparable_residual_drift_ratio
+    irreparable = _clean_float(row.get("max_ridr")) >= irreparable_limit
     return collapse, irreparable
 
 
@@ -166,6 +177,7 @@ def _run_pelicun_group(
     im_value: float,
     angle_cost_factor: float,
     angle_time_factor: float,
+    irreparable_residual_drift_ratio: float,
     sample_size: int,
     output_dir: Path,
 ) -> pd.DataFrame:
@@ -253,6 +265,7 @@ def _run_pelicun_group(
                 "IM_g": im_value,
                 "angle_cost_factor": angle_cost_factor,
                 "angle_time_factor": angle_time_factor,
+                IRREPARABLE_RATIO_COLUMN: irreparable_residual_drift_ratio,
                 "collapse": False,
                 "irreparable": False,
                 "repair_cost_total_usd": cost,
@@ -274,6 +287,7 @@ def _replacement_samples(
     im_value: float,
     angle_cost_factor: float,
     angle_time_factor: float,
+    irreparable_residual_drift_ratio: float,
     sample_size: int,
 ) -> pd.DataFrame:
     """按倒塌或不可修复比例生成替换损失样本。"""
@@ -284,7 +298,7 @@ def _replacement_samples(
     rows = []
     for sample_index in range(sample_size):
         source = replacement_rows.iloc[sample_index % len(replacement_rows)]
-        collapse, irreparable = _is_replacement_case(config, source)
+        collapse, irreparable = _is_replacement_case(config, source, irreparable_residual_drift_ratio)
         rows.append(
             {
                 "system": system,
@@ -292,6 +306,7 @@ def _replacement_samples(
                 "IM_g": im_value,
                 "angle_cost_factor": angle_cost_factor,
                 "angle_time_factor": angle_time_factor,
+                IRREPARABLE_RATIO_COLUMN: irreparable_residual_drift_ratio,
                 "collapse": collapse,
                 "irreparable": irreparable,
                 "repair_cost_total_usd": config.building.replacement_cost_usd,
@@ -318,50 +333,55 @@ def run_pelicun_loss(config: StudyConfig, ida_results: pd.DataFrame) -> pd.DataF
     for (system, im_value), group in ida_results.groupby(group_columns, dropna=False):
         cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
         time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
-        replacement_mask = group.apply(lambda row: any(_is_replacement_case(config, row)), axis=1)
-        replacement_rows = group.loc[replacement_mask].reset_index(drop=True)
-        pelicun_rows = group.loc[~replacement_mask].reset_index(drop=True)
-        replacement_count = int(round(sample_size * len(replacement_rows) / max(1, len(group))))
-        if len(replacement_rows) > 0:
-            replacement_count = max(1, replacement_count)
-        pelicun_count = max(0, sample_size - replacement_count)
+        for irreparable_ratio in config.loss.irreparable_residual_drift_ratios:
+            replacement_mask = group.apply(lambda row: any(_is_replacement_case(config, row, irreparable_ratio)), axis=1)
+            replacement_rows = group.loc[replacement_mask].reset_index(drop=True)
+            pelicun_rows = group.loc[~replacement_mask].reset_index(drop=True)
+            replacement_count = int(round(sample_size * len(replacement_rows) / max(1, len(group))))
+            if len(replacement_rows) > 0:
+                replacement_count = max(1, replacement_count)
+            pelicun_count = max(0, sample_size - replacement_count)
 
-        for cost_factor in cost_factors:
-            for time_factor in time_factors:
-                frames = []
-                if pelicun_count > 0 and not pelicun_rows.empty:
-                    safe_im = f"{float(im_value):.3f}".replace(".", "p")
-                    safe_cost_factor = f"{float(cost_factor):.2f}".replace(".", "p")
-                    safe_time_factor = f"{float(time_factor):.2f}".replace(".", "p")
-                    frames.append(
-                        _run_pelicun_group(
-                            config,
-                            pelicun_rows,
-                            str(system),
-                            float(im_value),
-                            float(cost_factor),
-                            float(time_factor),
-                            pelicun_count,
-                            output_root
-                            / str(system)
-                            / f"IM_{safe_im}g"
-                            / f"cost_{safe_cost_factor}_time_{safe_time_factor}",
+            for cost_factor in cost_factors:
+                for time_factor in time_factors:
+                    frames = []
+                    if pelicun_count > 0 and not pelicun_rows.empty:
+                        safe_im = f"{float(im_value):.3f}".replace(".", "p")
+                        safe_cost_factor = f"{float(cost_factor):.2f}".replace(".", "p")
+                        safe_time_factor = f"{float(time_factor):.2f}".replace(".", "p")
+                        safe_irreparable = f"{float(irreparable_ratio):.3f}".replace(".", "p")
+                        frames.append(
+                            _run_pelicun_group(
+                                config,
+                                pelicun_rows,
+                                str(system),
+                                float(im_value),
+                                float(cost_factor),
+                                float(time_factor),
+                                float(irreparable_ratio),
+                                pelicun_count,
+                                output_root
+                                / str(system)
+                                / f"irreparable_{safe_irreparable}"
+                                / f"IM_{safe_im}g"
+                                / f"cost_{safe_cost_factor}_time_{safe_time_factor}",
+                            )
                         )
-                    )
-                if replacement_count > 0:
-                    frames.append(
-                        _replacement_samples(
-                            config,
-                            replacement_rows,
-                            str(system),
-                            float(im_value),
-                            float(cost_factor),
-                            float(time_factor),
-                            replacement_count,
+                    if replacement_count > 0:
+                        frames.append(
+                            _replacement_samples(
+                                config,
+                                replacement_rows,
+                                str(system),
+                                float(im_value),
+                                float(cost_factor),
+                                float(time_factor),
+                                float(irreparable_ratio),
+                                replacement_count,
+                            )
                         )
-                    )
-                if frames:
-                    loss_frames.append(pd.concat(frames, ignore_index=True))
+                    if frames:
+                        loss_frames.append(pd.concat(frames, ignore_index=True))
 
     if not loss_frames:
         return pd.DataFrame()

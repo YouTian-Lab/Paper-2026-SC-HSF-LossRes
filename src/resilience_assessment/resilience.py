@@ -7,6 +7,8 @@ import pandas as pd
 
 from .config import StudyConfig
 
+IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
+
 
 def recovery_trajectory(recovery_time_days: float, loss_ratio: float, horizon_days: int = 365) -> pd.DataFrame:
     """构造线性功能恢复曲线。
@@ -38,17 +40,16 @@ def summarize_resilience(config: StudyConfig, loss: pd.DataFrame) -> pd.DataFram
     if loss.empty:
         return pd.DataFrame()
     group_cols = ["system", "IM_g", "angle_cost_factor", "angle_time_factor"]
+    if IRREPARABLE_RATIO_COLUMN in loss.columns:
+        group_cols.append(IRREPARABLE_RATIO_COLUMN)
     rows = []
     for keys, group in loss.groupby(group_cols, dropna=False):
-        system, im, cost_factor, time_factor = keys
+        key_values = dict(zip(group_cols, keys if isinstance(keys, tuple) else (keys,)))
         recovery = float(group["recovery_time_days"].mean())
         loss_ratio = float(group["loss_ratio"].mean())
         rows.append(
             {
-                "system": system,
-                "IM_g": im,
-                "angle_cost_factor": cost_factor,
-                "angle_time_factor": time_factor,
+                **key_values,
                 "mean_repair_cost_usd": float(group["repair_cost_total_usd"].mean()),
                 "mean_repair_time_days": float(group["repair_time_days"].mean()),
                 "mean_recovery_time_days": recovery,

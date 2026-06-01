@@ -40,6 +40,7 @@ TIME_BREAKDOWN_COLUMNS = (
     "replacement_time_collapse_days",
     "replacement_time_irreparable_days",
 )
+IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
 
 
 OCCUPANCY_TO_MDOF = {
@@ -55,7 +56,7 @@ OCCUPANCY_TO_MDOF = {
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_ida2d_bidir_{config.model_variant}_cost_time_v2"
+    return f"custom_angle_sc_outer_ida2d_bidir_{config.model_variant}_cost_time_irrep_v3"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -99,7 +100,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
         "loss": {
             "result_schema_version": loss_result_schema_version(config),
             "collapse_drift_ratio": config.loss.collapse_drift_ratio,
-            "irreparable_residual_drift_ratio": config.loss.irreparable_residual_drift_ratio,
+            "irreparable_residual_drift_ratios": config.loss.irreparable_residual_drift_ratios,
             "angle_cost_factor_scenarios": config.loss.angle_cost_factor_scenarios,
             "angle_time_factor_scenarios": config.loss.angle_time_factor_scenarios,
             "samples_per_case": config.loss.samples_per_case,
@@ -311,10 +312,14 @@ def pelicun_case_output_dir(
     im_value: float,
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
+    irreparable_residual_drift_ratio: float | None = None,
 ) -> Path:
     """返回当前命名规则下的 pelicun 单个损失工况输出目录。"""
 
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
+    if irreparable_residual_drift_ratio is not None:
+        safe_irreparable = _safe_case_value(irreparable_residual_drift_ratio, 3)
+        output_root = output_root / f"irreparable_{safe_irreparable}"
     safe_im = _safe_case_value(im_value, 3)
     if system == "angle_mrf":
         safe_cost_factor = _safe_case_value(angle_cost_factor, 2)
@@ -328,18 +333,27 @@ def _pelicun_case_output_candidates(
     im_value: float,
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
+    irreparable_residual_drift_ratio: float | None = None,
 ) -> list[Path]:
     """返回当前和旧版命名规则下可能存在的 pelicun 输出目录。"""
 
-    preferred = pelicun_case_output_dir(system, im_value, angle_cost_factor, angle_time_factor)
+    preferred = pelicun_case_output_dir(
+        system,
+        im_value,
+        angle_cost_factor,
+        angle_time_factor,
+        irreparable_residual_drift_ratio,
+    )
     if system != "angle_mrf":
-        return [preferred]
+        legacy = pelicun_case_output_dir(system, im_value, angle_cost_factor, angle_time_factor, None)
+        return [preferred, legacy] if legacy != preferred else [preferred]
 
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
     safe_im = _safe_case_value(im_value, 3)
     safe_cost_factor = _safe_case_value(angle_cost_factor, 2)
     return [
         preferred,
+        pelicun_case_output_dir(system, im_value, angle_cost_factor, angle_time_factor, None),
         output_root / f"IM_{safe_im}g_factor_{safe_cost_factor}",
         output_root / f"IM_{safe_im}g",
     ]
@@ -350,10 +364,17 @@ def _existing_pelicun_case_output_dir(
     im_value: float,
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
+    irreparable_residual_drift_ratio: float | None = None,
 ) -> Path:
     """优先返回已有分组损失文件的 pelicun 输出目录。"""
 
-    candidates = _pelicun_case_output_candidates(system, im_value, angle_cost_factor, angle_time_factor)
+    candidates = _pelicun_case_output_candidates(
+        system,
+        im_value,
+        angle_cost_factor,
+        angle_time_factor,
+        irreparable_residual_drift_ratio,
+    )
     for candidate in candidates:
         if (candidate / "output" / "DV_repair_grp.zip").exists():
             return candidate
@@ -445,6 +466,7 @@ def component_repair_cost_contributions(
     im_value: float,
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
+    irreparable_residual_drift_ratio: float | None = None,
 ) -> pd.DataFrame:
     """读取 pelicun 分组输出，按构件 ID 汇总平均维修费用贡献。
 
@@ -454,13 +476,20 @@ def component_repair_cost_contributions(
         im_value: 目标 IDA 强度点，单位为 g。
         angle_cost_factor: 角钢构件费用敏感性系数。
         angle_time_factor: 角钢构件工期敏感性系数。
+        irreparable_residual_drift_ratio: 不可修复残余位移角阈值，用于定位对应损失情景输出。
 
     返回:
         包含 ``component_id``、``category``、``mean_repair_cost_usd`` 等列的表格。
         这里只统计构件维修费用，不把倒塌重建和不可修复重建列计入构件贡献。
     """
 
-    output_dir = _existing_pelicun_case_output_dir(system, im_value, angle_cost_factor, angle_time_factor)
+    output_dir = _existing_pelicun_case_output_dir(
+        system,
+        im_value,
+        angle_cost_factor,
+        angle_time_factor,
+        irreparable_residual_drift_ratio,
+    )
     group = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_grp.zip", compression="zip")
     columns = [
         "system",
@@ -521,6 +550,7 @@ def _aggregate_to_loss_rows(
     im_value: float,
     cost_factor: float,
     time_factor: float,
+    irreparable_residual_drift_ratio: float,
     source_record_count: int,
     output_dir: Path,
 ) -> pd.DataFrame:
@@ -614,6 +644,7 @@ def _aggregate_to_loss_rows(
                 "IM_g": float(im_value),
                 "angle_cost_factor": float(cost_factor),
                 "angle_time_factor": float(time_factor),
+                IRREPARABLE_RATIO_COLUMN: float(irreparable_residual_drift_ratio),
                 "collapse": bool(breakdown["collapse"][sample_index]),
                 "irreparable": bool(breakdown["irreparable"][sample_index]),
                 "repair_cost_total_usd": float(cost),
@@ -642,6 +673,7 @@ def _replacement_loss_rows(
     im_value: float,
     cost_factor: float,
     time_factor: float,
+    irreparable_residual_drift_ratio: float,
     sample_count: int,
     source_record_count: int,
 ) -> pd.DataFrame:
@@ -656,6 +688,7 @@ def _replacement_loss_rows(
                 "IM_g": float(im_value),
                 "angle_cost_factor": float(cost_factor),
                 "angle_time_factor": float(time_factor),
+                IRREPARABLE_RATIO_COLUMN: float(irreparable_residual_drift_ratio),
                 "collapse": True,
                 "irreparable": True,
                 "repair_cost_total_usd": config.building.replacement_cost_usd,
@@ -705,36 +738,40 @@ def _run_system_loss(
             required = "/".join(edp_types)
             raise ValueError(f"{system} 损失评估需要 IDA 结果中的 {required} 双向转角 EDP；请先重新运行 IDA 阶段。")
 
-    assessment = PelicunLossAssessment(
-        NumOfStories=config.num_stories,
-        FloorArea_sqft=config.building.story_area_m2 * M2_TO_FT2,
-        OccupancyType=_mdof_occupancy(config),
-        SampleSize=config.loss.samples_per_case,
-        Seed=config.loss.rng_seed,
-        IrreparableMedian=config.loss.irreparable_residual_drift_ratio,
-    )
     struct_cmp = _structural_cmp_for_mdof(config, system)
     frames: list[pd.DataFrame] = []
 
-    case_rows: list[tuple[float, float, float]] = []
+    assessments: dict[float, PelicunLossAssessment] = {}
+    case_rows: list[tuple[float, float, float, float]] = []
     for im_value in sorted(ida.loc[ida["system"] == system, "IM_g"].astype(float).unique()):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
         if ida_group.empty:
             continue
         cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
         time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
-        for cost_factor in cost_factors:
-            for time_factor in time_factors:
-                case_rows.append((float(im_value), float(cost_factor), float(time_factor)))
+        for irreparable_ratio in config.loss.irreparable_residual_drift_ratios:
+            for cost_factor in cost_factors:
+                for time_factor in time_factors:
+                    case_rows.append((float(im_value), float(cost_factor), float(time_factor), float(irreparable_ratio)))
 
-    for im_value, cost_factor, time_factor in tqdm(
+    for im_value, cost_factor, time_factor, irreparable_ratio in tqdm(
         case_rows,
         desc=f"Loss {system}",
         unit="case",
         dynamic_ncols=True,
     ):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
-        output_dir = pelicun_case_output_dir(system, im_value, cost_factor, time_factor)
+        if irreparable_ratio not in assessments:
+            assessments[irreparable_ratio] = PelicunLossAssessment(
+                NumOfStories=config.num_stories,
+                FloorArea_sqft=config.building.story_area_m2 * M2_TO_FT2,
+                OccupancyType=_mdof_occupancy(config),
+                SampleSize=config.loss.samples_per_case,
+                Seed=config.loss.rng_seed,
+                IrreparableMedian=irreparable_ratio,
+            )
+        assessment = assessments[irreparable_ratio]
+        output_dir = pelicun_case_output_dir(system, im_value, cost_factor, time_factor, irreparable_ratio)
         custom_components = _custom_components_for_system(
             config,
             system,
@@ -766,6 +803,7 @@ def _run_system_loss(
                     float(im_value),
                     float(cost_factor),
                     float(time_factor),
+                    float(irreparable_ratio),
                     config.loss.samples_per_case,
                     len(ida_group),
                 )
@@ -779,6 +817,7 @@ def _run_system_loss(
                     float(im_value),
                     float(cost_factor),
                     float(time_factor),
+                    float(irreparable_ratio),
                     len(ida_group),
                     output_dir,
                 )
@@ -789,9 +828,10 @@ def _run_system_loss(
 def _expected_loss_case_index(config: StudyConfig, ida: pd.DataFrame) -> pd.MultiIndex:
     """根据当前 IDA 结果生成损失评估应覆盖的工况索引。"""
 
-    rows: list[tuple[str, float, float, float]] = []
+    index_names = ["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "IM_g"]
+    rows: list[tuple[str, float, float, float, float]] = []
     if ida.empty or "system" not in ida.columns or "IM_g" not in ida.columns:
-        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "angle_time_factor", "IM_g"])
+        return pd.MultiIndex.from_tuples([], names=index_names)
     for system in config.systems:
         system_ida = ida.loc[ida["system"] == system]
         if system_ida.empty:
@@ -799,18 +839,20 @@ def _expected_loss_case_index(config: StudyConfig, ida: pd.DataFrame) -> pd.Mult
         cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
         time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
         im_values = sorted(system_ida["IM_g"].astype(float).round(8).unique())
-        for cost_factor in cost_factors:
-            for time_factor in time_factors:
-                for im_value in im_values:
-                    rows.append(
-                        (
-                            system,
-                            round(float(cost_factor), 8),
-                            round(float(time_factor), 8),
-                            round(float(im_value), 8),
+        for irreparable_ratio in config.loss.irreparable_residual_drift_ratios:
+            for cost_factor in cost_factors:
+                for time_factor in time_factors:
+                    for im_value in im_values:
+                        rows.append(
+                            (
+                                system,
+                                round(float(cost_factor), 8),
+                                round(float(time_factor), 8),
+                                round(float(irreparable_ratio), 8),
+                                round(float(im_value), 8),
+                            )
                         )
-                    )
-    return pd.MultiIndex.from_tuples(rows, names=["system", "angle_cost_factor", "angle_time_factor", "IM_g"])
+    return pd.MultiIndex.from_tuples(rows, names=index_names)
 
 
 def _required_loss_columns() -> set[str]:
@@ -821,6 +863,7 @@ def _required_loss_columns() -> set[str]:
         "IM_g",
         "angle_cost_factor",
         "angle_time_factor",
+        IRREPARABLE_RATIO_COLUMN,
         "repair_cost_total_usd",
         "repair_time_days",
         "repair_time_sequential_days",
@@ -835,13 +878,15 @@ def _required_loss_columns() -> set[str]:
 def _loss_case_index_from_frame(loss: pd.DataFrame) -> pd.MultiIndex:
     """从损失结果表中提取标准化的 ``system-factor-IM`` 工况索引。"""
 
-    required_columns = {"system", "angle_cost_factor", "angle_time_factor", "IM_g"}
+    index_columns = ["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "IM_g"]
+    required_columns = set(index_columns)
     if loss.empty or not required_columns.issubset(loss.columns):
-        return pd.MultiIndex.from_tuples([], names=["system", "angle_cost_factor", "angle_time_factor", "IM_g"])
-    normalized = loss.loc[:, ["system", "angle_cost_factor", "angle_time_factor", "IM_g"]].copy()
+        return pd.MultiIndex.from_tuples([], names=index_columns)
+    normalized = loss.loc[:, index_columns].copy()
     normalized["system"] = normalized["system"].astype(str)
     normalized["angle_cost_factor"] = normalized["angle_cost_factor"].astype(float).round(8)
     normalized["angle_time_factor"] = normalized["angle_time_factor"].astype(float).round(8)
+    normalized[IRREPARABLE_RATIO_COLUMN] = normalized[IRREPARABLE_RATIO_COLUMN].astype(float).round(8)
     normalized["IM_g"] = normalized["IM_g"].astype(float).round(8)
     return pd.MultiIndex.from_frame(normalized.drop_duplicates())
 
@@ -872,7 +917,8 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
     observed["IM_g"] = observed["IM_g"].astype(float).round(8)
     observed["angle_cost_factor"] = observed["angle_cost_factor"].astype(float).round(8)
     observed["angle_time_factor"] = observed["angle_time_factor"].astype(float).round(8)
-    counts = observed.groupby(["system", "angle_cost_factor", "angle_time_factor", "IM_g"]).size()
+    observed[IRREPARABLE_RATIO_COLUMN] = observed[IRREPARABLE_RATIO_COLUMN].astype(float).round(8)
+    counts = observed.groupby(["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "IM_g"]).size()
     complete = expected.intersection(counts[counts >= config.loss.samples_per_case].index)
     if len(complete) == 0:
         return pd.DataFrame()
@@ -883,6 +929,7 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
             str(row.system),
             round(float(row.angle_cost_factor), 8),
             round(float(row.angle_time_factor), 8),
+            round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8),
             round(float(row.IM_g), 8),
         )
         in complete_keys
@@ -904,7 +951,7 @@ def filter_ida_for_loss_cases(ida: pd.DataFrame, cases: pd.MultiIndex) -> pd.Dat
 
     if ida.empty or len(cases) == 0:
         return ida.iloc[0:0].copy()
-    needed = {(str(system), round(float(im_value), 8)) for system, _, _, im_value in cases.to_list()}
+    needed = {(str(system), round(float(im_value), 8)) for system, _, _, _, im_value in cases.to_list()}
     mask = [
         (str(row.system), round(float(row.IM_g), 8)) in needed
         for row in ida.itertuples(index=False)
@@ -927,6 +974,7 @@ def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) ->
             str(row.system),
             round(float(row.angle_cost_factor), 8),
             round(float(row.angle_time_factor), 8),
+            round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8),
             round(float(row.IM_g), 8),
         )
         for row in new.itertuples(index=False)
@@ -936,6 +984,7 @@ def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) ->
             str(row.system),
             round(float(row.angle_cost_factor), 8),
             round(float(row.angle_time_factor), 8),
+            round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8),
             round(float(row.IM_g), 8),
         )
         not in new_keys
@@ -944,7 +993,7 @@ def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) ->
     merged = pd.concat([existing.loc[keep], new], ignore_index=True)
     sort_columns = [
         column
-        for column in ["system", "IM_g", "angle_cost_factor", "angle_time_factor", "record"]
+        for column in ["system", IRREPARABLE_RATIO_COLUMN, "IM_g", "angle_cost_factor", "angle_time_factor", "record"]
         if column in merged.columns
     ]
     return merged.sort_values(sort_columns).reset_index(drop=True)

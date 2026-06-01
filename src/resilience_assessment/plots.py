@@ -19,7 +19,13 @@ from scipy.optimize import minimize
 from scipy.stats import norm
 
 from .config import StudyConfig
-from .ida import _ida_analysis_delta_t_signature, angle_ida_schema, base_ida_schema, compatible_ida_schemas
+from .ida import (
+    _ida_analysis_delta_t_signature,
+    _rotation_edp_types_for_system,
+    angle_ida_schema,
+    base_ida_schema,
+    compatible_ida_schemas,
+)
 from .loss import (
     _existing_pelicun_case_output_dir,
     _explicit_structural_component_ids,
@@ -77,6 +83,7 @@ COMPONENT_CATEGORY_LABELS = {
     "structural": "Structural components",
     "nonstructural": "Nonstructural components",
 }
+IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
 SYSTEM_LINE_STYLES = {
     "mrf": "-",
     "angle_mrf": "--",
@@ -153,6 +160,21 @@ LEGACY_FIGURE_NAMES = {
     "24_repair_cost_time_cdf_angle_mrf.pdf",
     "27_recovery_fraction_angle_mrf.pdf",
     "30_story_repair_cost_breakdown_angle_mrf.pdf",
+    "14_mean_repair_cost.pdf",
+    "15_mean_repair_time.pdf",
+    "16_repair_cost_exceedance.pdf",
+    "17_repair_time_exceedance.pdf",
+    "18_mean_annual_loss.pdf",
+    "19_resilience_index.pdf",
+    "20_component_loss_contribution_SLE.pdf",
+    "21_component_loss_contribution_DBE.pdf",
+    "22_component_loss_contribution_MCE.pdf",
+    "23_repair_cost_time_cdf_mrf.pdf",
+    "25_repair_cost_time_cdf_model_SC_angle_mrf.pdf",
+    "26_recovery_fraction_mrf.pdf",
+    "28_recovery_fraction_model_SC_angle_mrf.pdf",
+    "29_story_repair_cost_breakdown_mrf.pdf",
+    "31_story_repair_cost_breakdown_model_SC_angle_mrf.pdf",
 }
 
 
@@ -329,6 +351,9 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         "20_drift_profile_*.pdf",
         "22_drift_profile_*.pdf",
         "24_drift_profile_*.pdf",
+        "32_story_rotation_boxplots_*.pdf",
+        "33_pra_rotation_boxplots_*.pdf",
+        "*_irrep_*.pdf",
     ):
         for path in out.glob(pattern):
             path.unlink()
@@ -347,6 +372,66 @@ def _filter_configured_systems(frame: pd.DataFrame, config: StudyConfig) -> pd.D
     if frame.empty or "system" not in frame.columns:
         return frame
     return frame[frame["system"].astype(str).isin(config.systems)].copy()
+
+
+def _ensure_irreparable_ratio_column(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame:
+    """补齐不可修复阈值列，兼容旧结果文件。"""
+
+    if frame.empty or IRREPARABLE_RATIO_COLUMN in frame.columns:
+        return frame
+    frame = frame.copy()
+    frame[IRREPARABLE_RATIO_COLUMN] = config.loss.irreparable_residual_drift_ratio
+    return frame
+
+
+def _configured_irreparable_ratios(config: StudyConfig, frame: pd.DataFrame) -> list[float]:
+    """按配置顺序返回当前结果中存在的不可修复残余位移角阈值。"""
+
+    frame = _ensure_irreparable_ratio_column(frame, config)
+    if frame.empty or IRREPARABLE_RATIO_COLUMN not in frame.columns:
+        return []
+    available = frame[IRREPARABLE_RATIO_COLUMN].astype(float).dropna().unique()
+    ratios = [
+        float(ratio)
+        for ratio in config.loss.irreparable_residual_drift_ratios
+        if np.any(np.isclose(available, float(ratio)))
+    ]
+    if ratios:
+        return ratios
+    return sorted(float(value) for value in available)
+
+
+def _filter_irreparable_ratio(frame: pd.DataFrame, config: StudyConfig, ratio: float) -> pd.DataFrame:
+    """按不可修复残余位移角阈值筛选单个损失情景。"""
+
+    frame = _ensure_irreparable_ratio_column(frame, config)
+    if frame.empty or IRREPARABLE_RATIO_COLUMN not in frame.columns:
+        return frame
+    return frame[np.isclose(frame[IRREPARABLE_RATIO_COLUMN].astype(float), float(ratio))].copy()
+
+
+def _safe_ratio_suffix(ratio: float) -> str:
+    """把不可修复阈值转换为文件名中稳定可读的后缀。"""
+
+    return f"{float(ratio):.3f}".replace(".", "p")
+
+
+def _scenario_suffix(ratio: float, ratio_count: int) -> str:
+    """生成多阈值绘图使用的文件名后缀。"""
+
+    return "" if ratio_count <= 1 else f"_irrep_{_safe_ratio_suffix(ratio)}"
+
+
+def _scenario_count(config: StudyConfig, ratios: list[float]) -> int:
+    """返回文件命名时应考虑的不可修复阈值情景数量。"""
+
+    return max(len(ratios), len(config.loss.irreparable_residual_drift_ratios))
+
+
+def _irreparable_ratio_label(ratio: float) -> str:
+    """生成不可修复阈值图题文字。"""
+
+    return f"Irreparable RIDR limit = {float(ratio) * 100.0:.1f}%"
 
 
 def _prepare_ida_data(ida: pd.DataFrame) -> pd.DataFrame:
@@ -652,6 +737,207 @@ def _current_ida_rows_for_fragility(config: StudyConfig, ida: pd.DataFrame, syst
     return system_ida
 
 
+def _angle_limit_state_values(config: StudyConfig) -> list[float]:
+    """返回角钢节点损伤状态转角阈值，供箱线图绘制水平参考线。"""
+
+    return [float(value) for value in config.custom_angle.limit_states if np.isfinite(float(value))]
+
+
+def _draw_angle_limit_state_lines(ax: plt.Axes, limit_states: list[float]) -> list[Line2D]:
+    """在单个坐标轴上绘制 DS1--DS3 转角阈值线，并返回图例句柄。"""
+
+    colors = [BASE_COLORS["rose"], BASE_COLORS["purple"], BASE_COLORS["blue"]]
+    linestyles = [":", "--", "-."]
+    handles: list[Line2D] = []
+    for index, value in enumerate(limit_states, start=1):
+        color = colors[(index - 1) % len(colors)]
+        linestyle = linestyles[(index - 1) % len(linestyles)]
+        ax.axhline(value, color=color, linestyle=linestyle, linewidth=0.85, alpha=0.92)
+        handles.append(Line2D([], [], color=color, linestyle=linestyle, linewidth=0.85, label=f"DS{index}: {value:.3f} rad"))
+    return handles
+
+
+def _rotation_boxplot_axes(count: int) -> tuple[plt.Figure, np.ndarray]:
+    """按分面数量创建节点转角箱线图画布。"""
+
+    if count <= 1:
+        rows, cols = 1, 1
+    elif count <= 4:
+        rows, cols = 2, 2
+    elif count <= 6:
+        rows, cols = 2, 3
+    else:
+        rows, cols = 2, 4
+    fig_size = COMPONENT_FIGURE_SIZE_IN if count > 4 else WIDE_FIGURE_SIZE_IN
+    fig, axes = plt.subplots(rows, cols, figsize=fig_size, sharex=True, sharey=True)
+    return fig, np.atleast_1d(axes).ravel()
+
+
+def _format_rotation_boxplot_axis(ax: plt.Axes, im_values: list[float], title: str, *, show_xticks: bool) -> None:
+    """统一设置节点转角箱线图单个分面的坐标轴格式。"""
+
+    ax.set_title(title)
+    ax.set_xlim(-0.6, max(len(im_values) - 0.4, 0.6))
+    ax.set_xticks(np.arange(len(im_values), dtype=float))
+    labels = [f"{value:.2f}".rstrip("0").rstrip(".") for value in im_values]
+    ax.set_xticklabels(labels if show_xticks else [], rotation=45, ha="right", rotation_mode="anchor", fontsize=8)
+
+
+def _draw_rotation_boxes(ax: plt.Axes, grouped: pd.core.groupby.DataFrameGroupBy, column: str, im_values: list[float], color: str) -> float:
+    """在指定分面内绘制一个转角 EDP 随 Sa 变化的箱线图，并返回该分面的最大值。"""
+
+    data: list[np.ndarray] = []
+    positions: list[int] = []
+    data_max = 0.0
+    for position, im_value in enumerate(im_values):
+        if im_value not in grouped.groups:
+            continue
+        values = pd.to_numeric(grouped.get_group(im_value)[column], errors="coerce").abs().dropna().to_numpy(dtype=float)
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            continue
+        data.append(values)
+        positions.append(position)
+        data_max = max(data_max, float(np.max(values)))
+    if data:
+        ax.boxplot(
+            data,
+            positions=positions,
+            widths=0.52,
+            patch_artist=True,
+            boxprops={"facecolor": _lighten(color, 0.55), "edgecolor": _darken(color, 0.35), "linewidth": 0.55},
+            medianprops={"color": _darken(color, 0.55), "linewidth": 0.9},
+            whiskerprops={"color": _darken(color, 0.35), "linewidth": 0.55},
+            capprops={"color": _darken(color, 0.35), "linewidth": 0.55},
+            flierprops={
+                "marker": "o",
+                "markerfacecolor": _lighten(color, 0.25),
+                "markeredgecolor": _darken(color, 0.30),
+                "markersize": 1.6,
+                "markeredgewidth": 0.25,
+                "alpha": 0.55,
+            },
+        )
+    return data_max
+
+
+def _story_rotation_boxplot_data(config: StudyConfig, system_ida: pd.DataFrame) -> list[tuple[str, str]]:
+    """整理按楼层汇总的节点转角箱线图列。"""
+
+    panels: list[tuple[str, str]] = []
+    for story in range(1, config.num_stories + 1):
+        column = f"angle_rotation_story_{story}"
+        if column not in system_ida.columns:
+            continue
+        values = pd.to_numeric(system_ida[column], errors="coerce")
+        if values.notna().any() and np.nanmax(np.abs(values.to_numpy(dtype=float))) > 0.0:
+            panels.append((f"Story {story}", column))
+    return panels
+
+
+def _pra_rotation_boxplot_data(config: StudyConfig, system: str, system_ida: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
+    """整理按 PRA 节点位置汇总的节点转角箱线图列。"""
+
+    frame = system_ida.copy()
+    panels: list[tuple[str, str]] = []
+    for edp_type in _rotation_edp_types_for_system(config, system):
+        story_columns = [
+            f"angle_rotation_{str(edp_type).lower()}_story_{story}"
+            for story in range(1, config.num_stories + 1)
+            if f"angle_rotation_{str(edp_type).lower()}_story_{story}" in frame.columns
+        ]
+        if not story_columns:
+            continue
+        output_column = f"rotation_{str(edp_type).lower()}_max_story"
+        values = frame[story_columns].apply(pd.to_numeric, errors="coerce").abs()
+        frame[output_column] = values.max(axis=1, skipna=True)
+        if frame[output_column].notna().any() and float(frame[output_column].max()) > 0.0:
+            panels.append((str(edp_type), output_column))
+    return frame, panels
+
+
+def _plot_rotation_boxplot_panels(
+    config: StudyConfig,
+    system: str,
+    frame: pd.DataFrame,
+    panels: list[tuple[str, str]],
+    out: Path,
+    filename: str,
+    title_suffix: str,
+) -> None:
+    """绘制一个结构体系的多分面节点转角箱线图。"""
+
+    if frame.empty or not panels:
+        return
+    im_values = sorted(float(value) for value in frame["IM_g"].dropna().astype(float).unique())
+    if not im_values:
+        return
+
+    _style()
+    color = _system_color(system)
+    limit_states = _angle_limit_state_values(config)
+    fig, axes = _rotation_boxplot_axes(len(panels))
+    grouped = frame.groupby("IM_g")
+    data_max = 0.0
+    legend_handles: list[Line2D] = []
+    cols = int(round(len(axes) / max(int(np.ceil(len(axes) / 4)), 1))) if len(axes) > 4 else min(len(axes), 2)
+    for panel_index, (ax, (panel_title, column)) in enumerate(zip(axes, panels)):
+        # 每个分面对应一个楼层或一个节点位置，箱线图样本来自不同地震波记录。
+        data_max = max(data_max, _draw_rotation_boxes(ax, grouped, column, im_values, color))
+        legend_handles = _draw_angle_limit_state_lines(ax, limit_states)
+        show_xticks = len(panels) <= 4 or panel_index >= len(axes) - max(cols, 1)
+        _format_rotation_boxplot_axis(ax, im_values, panel_title, show_xticks=show_xticks)
+
+    for ax in axes[len(panels) :]:
+        ax.set_visible(False)
+
+    y_max = max([data_max, *limit_states, 1.0e-6]) * 1.08
+    for ax in axes[: len(panels)]:
+        ax.set_ylim(0.0, y_max)
+
+    fig.suptitle(f"{_system_label(system)} {title_suffix}", fontsize=DEFAULT_FONT_SIZE_PT, y=0.98)
+    fig.text(0.5, 0.045, r"$S_a(T_1)$ (g)", ha="center", va="center")
+    fig.text(0.012, 0.52, "Peak rotation (rad)", ha="center", va="center", rotation="vertical")
+    if legend_handles:
+        fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.935), ncol=len(legend_handles), frameon=False)
+    fig.subplots_adjust(left=0.08, right=0.99, bottom=0.16, top=0.84, wspace=0.12, hspace=0.32)
+    _save(fig, out / filename, tight_layout=False, bbox_inches="tight")
+
+
+def plot_node_rotation_boxplots(config: StudyConfig, ida: pd.DataFrame, out: Path) -> None:
+    """基于已有 IDA 转角 EDP 绘制楼层和节点位置箱线图。"""
+
+    if ida.empty or "system" not in ida.columns or "IM_g" not in ida.columns:
+        return
+    ida = _filter_configured_systems(ida, config)
+    for system in _configured_systems(config, ida["system"]):
+        system_ida = _current_ida_rows_for_fragility(config, ida, system)
+        if system_ida.empty:
+            continue
+
+        story_panels = _story_rotation_boxplot_data(config, system_ida)
+        _plot_rotation_boxplot_panels(
+            config,
+            system,
+            system_ida,
+            story_panels,
+            out,
+            f"32_story_rotation_boxplots_{system}.pdf",
+            "story rotation demand",
+        )
+
+        pra_frame, pra_panels = _pra_rotation_boxplot_data(config, system, system_ida)
+        _plot_rotation_boxplot_panels(
+            config,
+            system,
+            pra_frame,
+            pra_panels,
+            out,
+            f"33_pra_rotation_boxplots_{system}.pdf",
+            "PRA rotation demand",
+        )
+
+
 def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFrame:
     """始终基于当前 IDA 结果重新拟合倒塌易损性参数表。"""
 
@@ -710,37 +996,61 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
 def _fit_irreparable_fragility(config: StudyConfig, loss: pd.DataFrame, out: Path) -> pd.DataFrame:
     """由损失样本中不可修复概率拟合对数正态 CDF 参数表。"""
 
-    columns = ["system", "median_g", "logstd", "source"]
+    columns = ["system", IRREPARABLE_RATIO_COLUMN, "median_g", "logstd", "source"]
     base = loss[loss["angle_cost_factor"] == 1.0]
     if "angle_time_factor" in base.columns:
         base = base[base["angle_time_factor"] == 1.0]
+    base = _ensure_irreparable_ratio_column(base, config)
     base = _filter_configured_systems(base, config)
     rows = []
-    for system in _configured_systems(config, base["system"]):
-        group = base[base["system"].astype(str) == system]
-        grouped = group.groupby("IM_g").agg(
-            event_count=("irreparable", "sum"),
-            sample_count=("irreparable", "size"),
-        )
-        fit = _fit_lognormal_probability(
-            grouped.index.to_numpy(dtype=float),
-            grouped["event_count"].to_numpy(dtype=float),
-            grouped["sample_count"].to_numpy(dtype=float),
-        )
-        if fit is None:
-            continue
-        rows.append(
-            {
-                "system": system,
-                "median_g": fit[0],
-                "logstd": fit[1],
-                "source": "loss_results.irreparable",
-            }
-        )
+    for ratio in _configured_irreparable_ratios(config, base):
+        ratio_base = _filter_irreparable_ratio(base, config, ratio)
+        for system in _configured_systems(config, ratio_base["system"]):
+            group = ratio_base[ratio_base["system"].astype(str) == system]
+            grouped = group.groupby("IM_g").agg(
+                event_count=("irreparable", "sum"),
+                sample_count=("irreparable", "size"),
+            )
+            fit = _fit_lognormal_probability(
+                grouped.index.to_numpy(dtype=float),
+                grouped["event_count"].to_numpy(dtype=float),
+                grouped["sample_count"].to_numpy(dtype=float),
+            )
+            if fit is None:
+                continue
+            rows.append(
+                {
+                    "system": system,
+                    IRREPARABLE_RATIO_COLUMN: float(ratio),
+                    "median_g": fit[0],
+                    "logstd": fit[1],
+                    "source": "loss_results.irreparable",
+                }
+            )
     params = pd.DataFrame(rows, columns=columns)
     if not params.empty:
         path = project_root() / "results" / "irreparable_fragility_params.csv"
         path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            try:
+                existing = pd.read_csv(path)
+            except Exception:
+                existing = pd.DataFrame(columns=columns)
+            if set(columns).issubset(existing.columns):
+                valid_ratios = {round(float(ratio), 8) for ratio in config.loss.irreparable_residual_drift_ratios}
+                new_keys = {
+                    (str(row.system), round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8))
+                    for row in params.itertuples(index=False)
+                }
+                existing = existing[
+                    existing["system"].astype(str).isin(config.systems)
+                    & existing[IRREPARABLE_RATIO_COLUMN].astype(float).round(8).isin(valid_ratios)
+                ].copy()
+                keep = [
+                    (str(row.system), round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8)) not in new_keys
+                    for row in existing.itertuples(index=False)
+                ]
+                params = pd.concat([existing.loc[keep, columns], params], ignore_index=True)
         params.to_csv(path, index=False, encoding="utf-8-sig")
     return params
 
@@ -790,6 +1100,11 @@ def _add_probability_cdf_curves(
             )
             has_collapse_curve = True
         irreparable_row = irreparable_params[irreparable_params["system"] == system]
+        if IRREPARABLE_RATIO_COLUMN in irreparable_row.columns and IRREPARABLE_RATIO_COLUMN in loss.columns:
+            ratio = float(loss[IRREPARABLE_RATIO_COLUMN].astype(float).iloc[0])
+            irreparable_row = irreparable_row[
+                np.isclose(irreparable_row[IRREPARABLE_RATIO_COLUMN].astype(float), ratio)
+            ]
         if not irreparable_row.empty:
             median = float(irreparable_row.iloc[0]["median_g"])
             logstd = float(irreparable_row.iloc[0]["logstd"])
@@ -983,6 +1298,8 @@ def _plot_repair_cdf_by_system(
     systems: list[str],
     im_values: list[float],
     out: Path,
+    file_suffix: str = "",
+    irreparable_ratio: float | None = None,
 ) -> None:
     """分别为两个结构体系绘制代表性烈度下的维修费用和维修时间 CDF。"""
 
@@ -1019,7 +1336,10 @@ def _plot_repair_cdf_by_system(
         )
         axes[1].set_ylabel("")
         handles, labels = axes[0].get_legend_handles_labels()
-        fig.suptitle(_system_label(system), fontsize=DEFAULT_FONT_SIZE_PT, y=0.99)
+        title = _system_label(system)
+        if irreparable_ratio is not None:
+            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
+        fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT, y=0.99)
         if handles:
             fig.legend(
                 handles,
@@ -1035,7 +1355,7 @@ def _plot_repair_cdf_by_system(
         fig.subplots_adjust(left=0.09, right=0.98, bottom=0.17, top=0.78, wspace=0.16)
         _save(
             fig,
-            out / f"{order.get(system, 25)}_repair_cost_time_cdf_{system}.pdf",
+            out / f"{order.get(system, 25)}_repair_cost_time_cdf_{system}{file_suffix}.pdf",
             tight_layout=False,
         )
 
@@ -1055,6 +1375,8 @@ def _plot_recovery_fraction_by_system(
     systems: list[str],
     im_values: list[float],
     out: Path,
+    file_suffix: str = "",
+    irreparable_ratio: float | None = None,
 ) -> None:
     """分别为两个结构体系绘制代表性烈度下的功能完全恢复比例曲线。"""
 
@@ -1089,7 +1411,10 @@ def _plot_recovery_fraction_by_system(
                 linestyle=line_styles[index % len(line_styles)],
                 label=_target_label(target),
             )
-        ax.set_title(_system_label(system))
+        title = _system_label(system)
+        if irreparable_ratio is not None:
+            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
+        ax.set_title(title)
         ax.set_xlabel("Post-earthquake time (days)")
         ax.set_ylabel("Recovery fraction")
         ax.set_xlim(0.0, float(horizon_days))
@@ -1098,7 +1423,7 @@ def _plot_recovery_fraction_by_system(
         if handles:
             fig.subplots_adjust(right=0.68)
             _external_legend(ax, handles, anchor_x=1.04)
-        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}.pdf", tight_layout=False, bbox_inches="tight")
+        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
 
 
 def _story_loss_targets(config: StudyConfig, im_values: list[float]) -> list[dict[str, float | str]]:
@@ -1143,13 +1468,14 @@ def _story_repair_cost_breakdown(
     config: StudyConfig,
     system: str,
     im_value: float,
+    irreparable_residual_drift_ratio: float | None = None,
 ) -> pd.DataFrame:
     """读取 pelicun 逐样本输出并按楼层汇总维修费用。
 
     这里只统计 ``Cost-*`` 构件维修费用列，显式跳过倒塌和不可修复重建列。
     """
 
-    output_dir = _existing_pelicun_case_output_dir(system, im_value, 1.0, 1.0)
+    output_dir = _existing_pelicun_case_output_dir(system, im_value, 1.0, 1.0, irreparable_residual_drift_ratio)
     sample = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_sample.zip", compression="zip")
     columns = ["story", "structural_cost_usd", "nonstructural_cost_usd"]
     if sample.empty:
@@ -1189,6 +1515,8 @@ def _plot_story_loss_breakdown_by_system(
     systems: list[str],
     im_values: list[float],
     out: Path,
+    file_suffix: str = "",
+    irreparable_ratio: float | None = None,
 ) -> None:
     """分别绘制两个结构体系的逐层维修费用分解图。"""
 
@@ -1201,7 +1529,7 @@ def _plot_story_loss_breakdown_by_system(
         records = []
         for target_index, target in enumerate(targets):
             selected_im = float(target["selected_im_g"])
-            breakdown = _story_repair_cost_breakdown(config, system, selected_im)
+            breakdown = _story_repair_cost_breakdown(config, system, selected_im, irreparable_ratio)
             if breakdown.empty:
                 continue
             breakdown = breakdown.copy()
@@ -1253,7 +1581,10 @@ def _plot_story_loss_breakdown_by_system(
                 label=label_nonstructural,
             )
 
-        ax.set_title(_system_label(system))
+        title = _system_label(system)
+        if irreparable_ratio is not None:
+            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
+        ax.set_title(title)
         ax.set_xlabel("Story")
         ax.set_ylabel("Mean component repair cost (kUSD)")
         ax.set_xticks(stories)
@@ -1272,7 +1603,7 @@ def _plot_story_loss_breakdown_by_system(
             color="#555555",
         )
         ax.legend(loc="upper left")
-        _save(fig, out / f"{order.get(system, 31)}_story_repair_cost_breakdown_{system}.pdf")
+        _save(fig, out / f"{order.get(system, 31)}_story_repair_cost_breakdown_{system}{file_suffix}.pdf")
 
 
 def _plot_component_contribution_axis(
@@ -1326,6 +1657,8 @@ def _plot_component_loss_contributions(
     systems: list[str],
     im_values: list[float],
     out: Path,
+    file_suffix: str = "",
+    irreparable_ratio: float | None = None,
 ) -> None:
     """绘制 SLE、DBE、MCE 下的构件维修费用贡献图。"""
 
@@ -1348,6 +1681,7 @@ def _plot_component_loss_contributions(
                 selected_im,
                 angle_cost_factor=1.0,
                 angle_time_factor=1.0,
+                irreparable_residual_drift_ratio=irreparable_ratio,
             )
             _plot_component_contribution_axis(ax, contribution, system)
             ax.set_xlabel("Component")
@@ -1356,6 +1690,8 @@ def _plot_component_loss_contributions(
             f"{level} ({return_period}-year, target "
             rf"$S_a$ = {float(target['target_sa_g']):.3f} g, analyzed IM = {selected_im:.3f} g)"
         )
+        if irreparable_ratio is not None:
+            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
         fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT)
         handles = [
             Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=COMPONENT_CATEGORY_LABELS[category])
@@ -1364,7 +1700,7 @@ def _plot_component_loss_contributions(
         fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.96), ncol=2, frameon=False)
         fig.subplots_adjust(left=0.09, right=0.98, bottom=0.33, top=0.78, wspace=0.18)
         figure_order = order.get(level, index)
-        _save(fig, out / f"{figure_order}_component_loss_contribution_{level}.pdf", tight_layout=False)
+        _save(fig, out / f"{figure_order}_component_loss_contribution_{level}{file_suffix}.pdf", tight_layout=False)
 
 
 def _plot_mean_repair_time(
@@ -1373,6 +1709,8 @@ def _plot_mean_repair_time(
     systems: list[str],
     im_values: list[float],
     out: Path,
+    file_suffix: str = "",
+    irreparable_ratio: float | None = None,
 ) -> None:
     """绘制平均顺序维修时间组成图，并叠加倒塌和不可修复概率 CDF。"""
 
@@ -1414,6 +1752,8 @@ def _plot_mean_repair_time(
     )
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
     ax.set_ylabel("Mean sequential repair time (days)")
+    if irreparable_ratio is not None:
+        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
     _add_return_period_lines(ax, im_values)
     fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
     _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
@@ -1422,7 +1762,7 @@ def _plot_mean_repair_time(
         order_text = ", ".join(_short_system_label(system) for system in systems)
         note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
     _external_legend(ax, component_handles + probability_handles + note_handles)
-    _save(fig, out / "15_mean_repair_time.pdf", tight_layout=False, bbox_inches="tight")
+    _save(fig, out / f"15_mean_repair_time{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
 
 
 def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
@@ -1430,87 +1770,98 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
 
     _style()
     if not loss.empty:
-        base = loss[loss["angle_cost_factor"] == 1.0]
-        if "angle_time_factor" in base.columns:
-            base = base[base["angle_time_factor"] == 1.0]
-        base = _filter_configured_systems(base, config)
-        if base.empty:
-            return
-        im_values = sorted(base["IM_g"].astype(float).unique())
-        systems = _configured_systems(config, base["system"])
-        if not systems:
-            return
-        fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
-        x = np.arange(len(im_values), dtype=float)
-        width, offsets = _grouped_bar_layout(len(systems))
-        summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
-        for offset, system in zip(offsets, systems):
-            system_summary = summary[summary["system"] == system].set_index("IM_g")
-            positions = x + offset
-            bottom = np.zeros(len(im_values), dtype=float)
-            for column, _, color, hatch in LOSS_STACK_COLUMNS:
-                values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values]) / 1000.0
-                ax.bar(
-                    positions,
-                    values,
-                    width=width,
-                    bottom=bottom,
-                    color=color,
-                    edgecolor=_darken(color, 0.50),
-                    linewidth=0.25,
-                    hatch=hatch,
-                )
-                bottom = bottom + values
-        component_handles = [
-            Patch(facecolor=color, edgecolor=_darken(color, 0.50), hatch=hatch, label=label)
-            for _, label, color, hatch in LOSS_STACK_COLUMNS
-        ]
-        ax.set_xticks(x)
-        ax.set_xticklabels(
-            [f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values],
-            rotation=45,
-            ha="right",
-            rotation_mode="anchor",
-        )
-        ax.set_xlabel(r"$S_a(T_1)$ (g)")
-        ax.set_ylabel("Mean repair cost (kUSD)")
-        _add_return_period_lines(ax, im_values)
-        fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
-        _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
-        note_handles = []
-        if systems:
-            order_text = ", ".join(_short_system_label(system) for system in systems)
-            note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-        _external_legend(ax, component_handles + probability_handles + note_handles)
-        _save(fig, out / "14_mean_repair_cost.pdf", tight_layout=False, bbox_inches="tight")
-        _plot_mean_repair_time(config, base, systems, im_values, out)
-        _plot_repair_cdf_by_system(config, base, systems, im_values, out)
-        _plot_recovery_fraction_by_system(config, base, systems, im_values, out)
-        _plot_story_loss_breakdown_by_system(config, systems, im_values, out)
-        _plot_component_loss_contributions(config, systems, im_values, out)
+        loss_base = loss[loss["angle_cost_factor"] == 1.0]
+        if "angle_time_factor" in loss_base.columns:
+            loss_base = loss_base[loss_base["angle_time_factor"] == 1.0]
+        loss_base = _ensure_irreparable_ratio_column(_filter_configured_systems(loss_base, config), config)
+        ratios = _configured_irreparable_ratios(config, loss_base)
+        for ratio in ratios:
+            base = _filter_irreparable_ratio(loss_base, config, ratio)
+            if base.empty:
+                continue
+            im_values = sorted(base["IM_g"].astype(float).unique())
+            systems = _configured_systems(config, base["system"])
+            if not systems:
+                continue
+            file_suffix = _scenario_suffix(ratio, _scenario_count(config, ratios))
+            fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+            x = np.arange(len(im_values), dtype=float)
+            width, offsets = _grouped_bar_layout(len(systems))
+            summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
+            for offset, system in zip(offsets, systems):
+                system_summary = summary[summary["system"] == system].set_index("IM_g")
+                positions = x + offset
+                bottom = np.zeros(len(im_values), dtype=float)
+                for column, _, color, hatch in LOSS_STACK_COLUMNS:
+                    values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values]) / 1000.0
+                    ax.bar(
+                        positions,
+                        values,
+                        width=width,
+                        bottom=bottom,
+                        color=color,
+                        edgecolor=_darken(color, 0.50),
+                        linewidth=0.25,
+                        hatch=hatch,
+                    )
+                    bottom = bottom + values
+            component_handles = [
+                Patch(facecolor=color, edgecolor=_darken(color, 0.50), hatch=hatch, label=label)
+                for _, label, color, hatch in LOSS_STACK_COLUMNS
+            ]
+            ax.set_xticks(x)
+            ax.set_xticklabels(
+                [f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values],
+                rotation=45,
+                ha="right",
+                rotation_mode="anchor",
+            )
+            ax.set_xlabel(r"$S_a(T_1)$ (g)")
+            ax.set_ylabel("Mean repair cost (kUSD)")
+            ax.set_title(_irreparable_ratio_label(ratio))
+            _add_return_period_lines(ax, im_values)
+            fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
+            _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
+            note_handles = []
+            if systems:
+                order_text = ", ".join(_short_system_label(system) for system in systems)
+                note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
+            _external_legend(ax, component_handles + probability_handles + note_handles)
+            _save(fig, out / f"14_mean_repair_cost{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
+            _plot_mean_repair_time(config, base, systems, im_values, out, file_suffix, ratio)
+            _plot_repair_cdf_by_system(config, base, systems, im_values, out, file_suffix, ratio)
+            _plot_recovery_fraction_by_system(config, base, systems, im_values, out, file_suffix, ratio)
+            _plot_story_loss_breakdown_by_system(config, systems, im_values, out, file_suffix, ratio)
+            _plot_component_loss_contributions(config, systems, im_values, out, file_suffix, ratio)
 
     if not resilience.empty:
-        fig, ax = _subplots()
-        base = resilience[resilience["angle_cost_factor"] == 1.0]
-        if "angle_time_factor" in base.columns:
-            base = base[base["angle_time_factor"] == 1.0]
-        base = _filter_configured_systems(base, config)
-        for system in _configured_systems(config, base["system"]):
-            group = base[base["system"].astype(str) == system]
-            group = group.sort_values("IM_g")
-            ax.plot(
-                group["IM_g"],
-                group["resilience_index_365d"],
-                marker=_system_marker(system),
-                linestyle=_system_line_style(system),
-                color=_system_color(system),
-                label=_system_label(system),
-            )
-        ax.set_xlabel(r"$S_a(T_1)$ (g)")
-        ax.set_ylabel("Resilience index")
-        ax.set_ylim(0.0, 1.02)
-        ax.legend(loc="best")
-        _save(fig, out / "19_resilience_index.pdf")
+        resilience_base = resilience[resilience["angle_cost_factor"] == 1.0]
+        if "angle_time_factor" in resilience_base.columns:
+            resilience_base = resilience_base[resilience_base["angle_time_factor"] == 1.0]
+        resilience_base = _ensure_irreparable_ratio_column(_filter_configured_systems(resilience_base, config), config)
+        ratios = _configured_irreparable_ratios(config, resilience_base)
+        for ratio in ratios:
+            base = _filter_irreparable_ratio(resilience_base, config, ratio)
+            if base.empty:
+                continue
+            fig, ax = _subplots()
+            for system in _configured_systems(config, base["system"]):
+                group = base[base["system"].astype(str) == system]
+                group = group.sort_values("IM_g")
+                ax.plot(
+                    group["IM_g"],
+                    group["resilience_index_365d"],
+                    marker=_system_marker(system),
+                    linestyle=_system_line_style(system),
+                    color=_system_color(system),
+                    label=_system_label(system),
+                )
+            ax.set_xlabel(r"$S_a(T_1)$ (g)")
+            ax.set_ylabel("Resilience index")
+            ax.set_title(_irreparable_ratio_label(ratio))
+            ax.set_ylim(0.0, 1.02)
+            ax.legend(loc="best")
+            _save(fig, out / f"19_resilience_index{_scenario_suffix(ratio, _scenario_count(config, ratios))}.pdf")
 
 
 def _plot_risk_exceedance(
@@ -1520,6 +1871,7 @@ def _plot_risk_exceedance(
     threshold_scale: float,
     xlabel: str,
     output_path: Path,
+    irreparable_ratio: float | None = None,
 ) -> None:
     """绘制维修费用或维修时间的年均超越次数曲线。"""
 
@@ -1529,7 +1881,9 @@ def _plot_risk_exceedance(
     base = frame[frame["angle_cost_factor"] == 1.0]
     if "angle_time_factor" in base.columns:
         base = base[base["angle_time_factor"] == 1.0]
-    base = _filter_configured_systems(base, config)
+    base = _ensure_irreparable_ratio_column(_filter_configured_systems(base, config), config)
+    if irreparable_ratio is not None:
+        base = _filter_irreparable_ratio(base, config, irreparable_ratio)
     if base.empty:
         return
 
@@ -1551,6 +1905,8 @@ def _plot_risk_exceedance(
         )
     ax.set_xlabel(xlabel)
     ax.set_xlim(left=0.0)
+    if irreparable_ratio is not None:
+        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
     _format_annual_frequency_axis(ax, config)
     ax.legend(loc="best")
     _save(fig, output_path)
@@ -1567,41 +1923,54 @@ def plot_risk(config: StudyConfig, out: Path) -> None:
         base = risk[risk["angle_cost_factor"] == 1.0]
         if "angle_time_factor" in base.columns:
             base = base[base["angle_time_factor"] == 1.0]
-        base = _filter_configured_systems(base, config)
-        if not base.empty:
-            systems = _configured_systems(config, base["system"])
-            base = base.set_index("system").loc[systems].reset_index()
+        base = _ensure_irreparable_ratio_column(_filter_configured_systems(base, config), config)
+        ratios = _configured_irreparable_ratios(config, base)
+        for ratio in ratios:
+            scenario_base = _filter_irreparable_ratio(base, config, ratio)
+            if scenario_base.empty:
+                continue
+            systems = _configured_systems(config, scenario_base["system"])
+            scenario_base = scenario_base.set_index("system").loc[systems].reset_index()
             _style()
             fig, ax = _subplots()
-            colors = [_system_color(system) for system in base["system"]]
+            colors = [_system_color(system) for system in scenario_base["system"]]
             edges = [_darken(color, 0.45) for color in colors]
             ax.bar(
-                [_short_system_label(system) for system in base["system"]],
-                base["mean_annual_loss_usd"] / 1000.0,
+                [_short_system_label(system) for system in scenario_base["system"]],
+                scenario_base["mean_annual_loss_usd"] / 1000.0,
                 color=colors,
                 edgecolor=edges,
                 linewidth=0.35,
             )
             ax.set_ylabel("Mean annual loss (kUSD)")
-            _save(fig, out / "18_mean_annual_loss.pdf")
+            ax.set_title(_irreparable_ratio_label(ratio))
+            _save(fig, out / f"18_mean_annual_loss{_scenario_suffix(ratio, _scenario_count(config, ratios))}.pdf")
     if cost_exc_path.exists():
-        _plot_risk_exceedance(
-            config,
-            pd.read_csv(cost_exc_path),
-            "repair_cost_threshold_usd",
-            1000.0,
-            "Repair cost threshold (kUSD)",
-            out / "16_repair_cost_exceedance.pdf",
-        )
+        cost_exc = pd.read_csv(cost_exc_path)
+        ratios = _configured_irreparable_ratios(config, _ensure_irreparable_ratio_column(cost_exc, config))
+        for ratio in ratios:
+            _plot_risk_exceedance(
+                config,
+                cost_exc,
+                "repair_cost_threshold_usd",
+                1000.0,
+                "Repair cost threshold (kUSD)",
+                out / f"16_repair_cost_exceedance{_scenario_suffix(ratio, _scenario_count(config, ratios))}.pdf",
+                ratio,
+            )
     if time_exc_path.exists():
-        _plot_risk_exceedance(
-            config,
-            pd.read_csv(time_exc_path),
-            "repair_time_threshold_days",
-            1.0,
-            "Repair time threshold (days)",
-            out / "17_repair_time_exceedance.pdf",
-        )
+        time_exc = pd.read_csv(time_exc_path)
+        ratios = _configured_irreparable_ratios(config, _ensure_irreparable_ratio_column(time_exc, config))
+        for ratio in ratios:
+            _plot_risk_exceedance(
+                config,
+                time_exc,
+                "repair_time_threshold_days",
+                1.0,
+                "Repair time threshold (days)",
+                out / f"17_repair_time_exceedance{_scenario_suffix(ratio, _scenario_count(config, ratios))}.pdf",
+                ratio,
+            )
 
 
 def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) -> None:
@@ -1657,7 +2026,9 @@ def create_all_figures(config: StudyConfig) -> None:
     loss_path = root / "results" / "loss_results.csv"
     resilience_path = root / "results" / "resilience_results.csv"
     if ida_path.exists():
-        plot_ida(config, pd.read_csv(ida_path), out)
+        ida = pd.read_csv(ida_path)
+        plot_ida(config, ida, out)
+        plot_node_rotation_boxplots(config, ida, out)
     plot_hazard(config, out)
     if loss_path.exists() and resilience_path.exists():
         plot_loss(config, pd.read_csv(loss_path), pd.read_csv(resilience_path), out)

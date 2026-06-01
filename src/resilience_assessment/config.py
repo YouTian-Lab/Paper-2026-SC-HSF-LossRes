@@ -59,11 +59,17 @@ class LossConfig:
     """损失分析控制参数和角钢敏感性参数。"""
 
     collapse_drift_ratio: float
-    irreparable_residual_drift_ratio: float
+    irreparable_residual_drift_ratios: list[float]
     angle_cost_factor_scenarios: list[float]
     angle_time_factor_scenarios: list[float]
     rng_seed: int
     samples_per_case: int
+
+    @property
+    def irreparable_residual_drift_ratio(self) -> float:
+        """返回默认不可修复残余位移角阈值，兼容旧调用。"""
+
+        return self.irreparable_residual_drift_ratios[0]
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,16 @@ def _parse_ida_analysis_delta_t(value: object) -> float | str:
     return parsed
 
 
+def _parse_positive_float_list(value: object, field_name: str) -> list[float]:
+    """把标量或数组配置解析为正浮点数列表。"""
+
+    values = value if isinstance(value, list) else [value]
+    parsed = [float(item) for item in values]
+    if not parsed or any(item <= 0.0 for item in parsed):
+        raise ValueError(f"{field_name} 必须为正数或正数数组。")
+    return parsed
+
+
 def load_config(path: Path) -> StudyConfig:
     """从 JSON 文件读取研究配置。
 
@@ -208,7 +224,10 @@ def load_config(path: Path) -> StudyConfig:
     loss_raw = raw["loss"]
     loss_config = LossConfig(
         collapse_drift_ratio=float(loss_raw["collapse_drift_ratio"]),
-        irreparable_residual_drift_ratio=float(loss_raw["irreparable_residual_drift_ratio"]),
+        irreparable_residual_drift_ratios=_parse_positive_float_list(
+            loss_raw["irreparable_residual_drift_ratio"],
+            "irreparable_residual_drift_ratio",
+        ),
         angle_cost_factor_scenarios=[float(v) for v in loss_raw.get("angle_cost_factor_scenarios", [1.0])],
         angle_time_factor_scenarios=[float(v) for v in loss_raw.get("angle_time_factor_scenarios", [1.0])],
         rng_seed=int(loss_raw.get("rng_seed", 20260512)),
