@@ -19,6 +19,18 @@ from .config import StudyConfig
 
 
 SC_ANGLE_OUTER_EDP_TYPES = ("PRA1", "PRA2", "PRA7", "PRA8")
+MRF_IMK_NODE_COMPONENT_ID = "CUSTOM.MRF_IMK_NODE"
+MRF_IMK_ROTATION_LIMIT_STATES = (0.03, 0.04, 0.05)
+MRF_IMK_ROTATION_BETA = 0.30
+MRF_IMK_ONE_SIDE_SOURCE_ID = "B.10.35.021"
+MRF_IMK_TWO_SIDE_SOURCE_ID = "B.10.35.031"
+MRF_IMK_NODE_DEMAND_GROUPS = (
+    ("PRA1", ("PRA1",), MRF_IMK_ONE_SIDE_SOURCE_ID, "Exterior one-sided IMK connection at left frame edge"),
+    ("PRA2_PRA3", ("PRA2", "PRA3"), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior two-sided IMK connection between bay 1 and bay 2"),
+    ("PRA4_PRA5", ("PRA4", "PRA5"), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior two-sided IMK connection between bay 2 and bay 3"),
+    ("PRA6_PRA7", ("PRA6", "PRA7"), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior two-sided IMK connection between bay 3 and bay 4"),
+    ("PRA8", ("PRA8",), MRF_IMK_ONE_SIDE_SOURCE_ID, "Exterior one-sided IMK connection at right frame edge"),
+)
 
 
 def component_directions(config: StudyConfig) -> tuple[str, ...]:
@@ -72,6 +84,50 @@ def sc_angle_component_ids(config: StudyConfig) -> tuple[str, ...]:
     """返回 SC 体系外侧角钢节点的位置化构件 ID。"""
 
     return component_ids_for_edp_types(config, sc_angle_rotation_edp_types(config))
+
+
+def mrf_imk_rotation_edp_types(config: StudyConfig) -> tuple[str, ...]:
+    """返回普通 MRF 中 IMK 梁端铰需要记录的 8 个基础转角 EDP。"""
+
+    edp_types = angle_rotation_edp_types(config)
+    expected_count = int(config.components.bay_count_per_frame) * 2
+    if len(edp_types) != expected_count:
+        raise ValueError("普通 MRF IMK 梁端转角 EDP 数量必须等于 components.bay_count_per_frame * 2。")
+    return edp_types
+
+
+def mrf_imk_node_edp_groups(config: StudyConfig) -> tuple[tuple[str, tuple[str, ...], str, str], ...]:
+    """返回普通 MRF 5 个物理 IMK 节点与 8 个梁端铰 EDP 的映射关系。"""
+
+    available = set(mrf_imk_rotation_edp_types(config))
+    missing = sorted({edp for _, edps, _, _ in MRF_IMK_NODE_DEMAND_GROUPS for edp in edps} - available)
+    if missing:
+        raise ValueError(f"普通 MRF IMK 节点损失缺少基础转角 EDP: {missing!r}")
+    return MRF_IMK_NODE_DEMAND_GROUPS
+
+
+def mrf_imk_node_edp_types(config: StudyConfig) -> tuple[str, ...]:
+    """返回普通 MRF 损失分析中使用的 5 个物理节点转角 EDP。"""
+
+    return tuple(edp_type for edp_type, _, _, _ in mrf_imk_node_edp_groups(config))
+
+
+def mrf_imk_node_component_id(edp_type: str) -> str:
+    """返回普通 MRF IMK 转角节点在 pelicun 中使用的位置化构件 ID。"""
+
+    return f"{MRF_IMK_NODE_COMPONENT_ID}.{str(edp_type)}"
+
+
+def mrf_imk_node_component_ids(config: StudyConfig) -> tuple[str, ...]:
+    """返回普通 MRF IMK 转角节点的全部位置化构件 ID。"""
+
+    return tuple(mrf_imk_node_component_id(edp_type) for edp_type in mrf_imk_node_edp_types(config))
+
+
+def uses_mrf_imk_rotation_components(config: StudyConfig, system: str) -> bool:
+    """判断指定体系是否在损失分析中使用 IMK 转角节点替代 FEMA 内置钢节点。"""
+
+    return system == "mrf" and bool(config.loss.use_mrf_imk_rotation_components)
 
 
 @dataclass(frozen=True)
@@ -243,6 +299,28 @@ def sc_angle_components(config: StudyConfig) -> list[PelicunComponent]:
     return angle_components_for_edp_types(config, sc_angle_rotation_edp_types(config))
 
 
+def mrf_imk_node_components(config: StudyConfig) -> list[PelicunComponent]:
+    """返回普通 MRF 基于 IMK 转角需求的 5 个物理钢梁柱节点构件清单。"""
+
+    components: list[PelicunComponent] = []
+    for direction in component_directions(config):
+        for edp_type, _, source_id, comment in mrf_imk_node_edp_groups(config):
+            components.append(
+                PelicunComponent(
+                    mrf_imk_node_component_id(edp_type),
+                    f"IMK rotation-based steel moment connection {edp_type}",
+                    "mrf_imk_rotation_node",
+                    "ea",
+                    _story_range(config),
+                    direction,
+                    config.components.frame_count_per_direction,
+                    f"{comment}; cloned from FEMA P-58 {source_id}.",
+                    edp_type,
+                )
+            )
+    return components
+
+
 def custom_angle_total_quantity(config: StudyConfig) -> float:
     """返回整栋建筑中自定义可更换角钢构件的总数量。"""
 
@@ -266,6 +344,11 @@ def component_inventory(config: StudyConfig, system: str) -> list[PelicunCompone
         return [
             *column_base_components(config),
             *sc_angle_components(config),
+        ]
+    if uses_mrf_imk_rotation_components(config, system):
+        return [
+            *column_base_components(config),
+            *mrf_imk_node_components(config),
         ]
     return standard_components(config)
 
@@ -412,6 +495,66 @@ def sc_angle_components_for_mdof(
         angle_cost_factor=angle_cost_factor,
         angle_time_factor=angle_time_factor,
     )
+
+
+def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
+    """生成普通 MRF IMK 转角节点传给 MDOFModel 的自定义构件表。
+
+    该表只负责数量、需求类型和基础 fragility 占位；损失模块会根据
+    ``fema_source_component_id`` 克隆 FEMA P-58 原始后果函数，避免把带数量区间的
+    Cost/Time 数据简化为单一数值。
+    """
+
+    cmp_ids: list[str] = []
+    edp_types: list[str] = []
+    locs: list[str] = []
+    dirs: list[str] = []
+    qtys: list[float] = []
+    units: list[str] = []
+    source_ids: list[str] = []
+    comments: list[str] = []
+    frag_theta_0: list[tuple[float, ...]] = []
+    frag_theta_1: list[tuple[float, ...]] = []
+    zero_consequence = tuple(0.0 for _ in MRF_IMK_ROTATION_LIMIT_STATES)
+    source_by_edp = {
+        edp_type: source_id
+        for edp_type, _, source_id, _ in mrf_imk_node_edp_groups(config)
+    }
+
+    for component in mrf_imk_node_components(config):
+        source_id = source_by_edp[component.edp_type]
+        for loc in _expand_story_locations(component.location, config):
+            cmp_ids.append(component.component_id)
+            edp_types.append(component.edp_type)
+            locs.append(loc)
+            dirs.append(component.direction)
+            qtys.append(float(component.quantity))
+            units.append(component.units)
+            source_ids.append(source_id)
+            comments.append(component.comment)
+            frag_theta_0.append(MRF_IMK_ROTATION_LIMIT_STATES)
+            frag_theta_1.append(tuple(MRF_IMK_ROTATION_BETA for _ in MRF_IMK_ROTATION_LIMIT_STATES))
+
+    frame = PelicunLossAssessment.make_custom_cmp(
+        cmp_id_list=cmp_ids,
+        edp_type_list=edp_types,
+        loc_list=locs,
+        dir_list=dirs,
+        qty_list=qtys,
+        frag_theta_0=frag_theta_0,
+        frag_theta_1=frag_theta_1,
+        cost_theta_0=[zero_consequence for _ in cmp_ids],
+        cost_theta_1=[zero_consequence for _ in cmp_ids],
+        time_theta_0=[zero_consequence for _ in cmp_ids],
+        time_theta_1=[zero_consequence for _ in cmp_ids],
+        unit_list=units,
+        demand_offset=[0 for _ in cmp_ids],
+        demand_directional=[1 for _ in cmp_ids],
+    )
+    frame["fema_source_component_id"] = source_ids
+    frame["raw_fema_repair_consequence"] = True
+    frame["Comment"] = comments
+    return frame
 
 
 def validate_standard_component_ids(config: StudyConfig) -> None:

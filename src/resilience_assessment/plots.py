@@ -18,6 +18,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
 
+from .components import MRF_IMK_ROTATION_LIMIT_STATES
 from .config import StudyConfig
 from .ida import (
     _ida_analysis_delta_t_signature,
@@ -743,6 +744,14 @@ def _angle_limit_state_values(config: StudyConfig) -> list[float]:
     return [float(value) for value in config.custom_angle.limit_states if np.isfinite(float(value))]
 
 
+def _rotation_limit_state_values(config: StudyConfig, system: str) -> list[float]:
+    """按结构体系返回节点转角箱线图使用的损伤状态阈值。"""
+
+    if system == "mrf" and config.model_variant == "imk":
+        return [float(value) for value in MRF_IMK_ROTATION_LIMIT_STATES]
+    return _angle_limit_state_values(config)
+
+
 def _draw_angle_limit_state_lines(ax: plt.Axes, limit_states: list[float]) -> list[Line2D]:
     """在单个坐标轴上绘制 DS1--DS3 转角阈值线，并返回图例句柄。"""
 
@@ -910,7 +919,7 @@ def _plot_rotation_boxplot_panels(
 
     _style()
     color = _system_color(system)
-    limit_states = _angle_limit_state_values(config)
+    limit_states = _rotation_limit_state_values(config, system)
     fig, axes = _rotation_boxplot_axes(len(panels))
     grouped = frame.groupby("IM_g")
     legend_handles: list[Line2D] = []

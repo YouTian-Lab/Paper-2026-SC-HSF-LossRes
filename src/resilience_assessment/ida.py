@@ -15,12 +15,13 @@ from MDOFModel.analysis import IDA_2D as mdof_ida_2d
 from MDOFModel.analysis import ReadRecord as mdof_read_record
 from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
-from .components import angle_rotation_edp_types, sc_angle_rotation_edp_types
+from .components import angle_rotation_edp_types, mrf_imk_rotation_edp_types, sc_angle_rotation_edp_types
 from .config import StudyConfig
 from .models import model_angle_mrf as model_angle_mrf_original
 from .models import model_SC_angle_mrf as model_sc_angle_mrf_original
 from .models import model_mrf as model_mrf_original, model_mrf_imk
 from .models import common_module_for_system, opensees_common
+from .models.opensees_imk_common import MRF_BEAM_HINGE_ELE_BASE
 from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
 from .utils import installed_package_version, project_root
 
@@ -61,6 +62,12 @@ def sc_angle_ida_schema(config: StudyConfig) -> str:
     return f"sc_outer_angle_pra4_ida2d_bidir_{effective_model_variant(config, 'model_SC_angle_mrf')}_v1"
 
 
+def mrf_imk_ida_schema(config: StudyConfig) -> str:
+    """返回普通 MRF 的 IMK 梁端转角 EDP schema。"""
+
+    return f"mrf_imk_rotation_pra8_ida2d_bidir_{effective_model_variant(config, 'mrf')}_v1"
+
+
 def _ida_schema_for_system(config: StudyConfig, system: str) -> str:
     """返回指定体系当前应使用的 IDA EDP schema。"""
 
@@ -68,12 +75,16 @@ def _ida_schema_for_system(config: StudyConfig, system: str) -> str:
         return angle_ida_schema(config)
     if system == "model_SC_angle_mrf":
         return sc_angle_ida_schema(config)
+    if system == "mrf" and effective_model_variant(config, system) == "imk":
+        return mrf_imk_ida_schema(config)
     return base_ida_schema(config, system)
 
 
 def _rotation_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
     """返回指定体系需要输出的角钢转角 EDP 子集。"""
 
+    if system == "mrf" and effective_model_variant(config, system) == "imk":
+        return mrf_imk_rotation_edp_types(config)
     if system == "angle_mrf":
         return angle_rotation_edp_types(config)
     if system == "model_SC_angle_mrf":
@@ -229,6 +240,21 @@ def _sc_angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[i
     return model_sc_angle_mrf_original.sc_outer_angle_hinge_tags_by_edp(config.num_stories)
 
 
+def _mrf_imk_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """返回普通 MRF 的 IMK 梁端铰单元按 PRA EDP 分组后的标签。"""
+
+    return tuple(
+        (
+            edp,
+            tuple(
+                MRF_BEAM_HINGE_ELE_BASE + story * 100 + bay * 10 + side
+                for story in range(1, config.num_stories + 1)
+            ),
+        )
+        for edp, bay, side in _angle_rotation_positions(config)
+    )
+
+
 @dataclass(frozen=True)
 class AngleRotationRecorderSetup:
     """可被 multiprocessing pickle 的角钢转角 recorder 注册器。"""
@@ -358,6 +384,12 @@ def _configure_sc_angle_rotation_edp(wrapper: GeneralModelWrapper, config: Study
     _configure_rotation_edp(wrapper, config, _sc_angle_hinge_tags_by_edp(config), sc_angle_rotation_edp_types(config))
 
 
+def _configure_mrf_imk_rotation_edp(wrapper: GeneralModelWrapper, config: StudyConfig) -> None:
+    """给普通 MRF 的 IMK 模型增加 PRA1--PRA8 梁端转角 EDP。"""
+
+    _configure_rotation_edp(wrapper, config, _mrf_imk_hinge_tags_by_edp(config), mrf_imk_rotation_edp_types(config))
+
+
 def _extra_edp_for_system(system: str, config: StudyConfig) -> dict[str, str] | None:
     """返回传给 MDOFModel IDA 的自定义 EDP 配置。"""
 
@@ -419,6 +451,8 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
         _configure_angle_rotation_edp(wrapper, config)
     elif system == "model_SC_angle_mrf":
         _configure_sc_angle_rotation_edp(wrapper, config)
+    elif system == "mrf" and effective_model_variant(config, system) == "imk":
+        _configure_mrf_imk_rotation_edp(wrapper, config)
     return wrapper
 
 

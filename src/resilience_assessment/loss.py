@@ -9,19 +9,28 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import MDOFModel.loss.PelicunLossAssessment as mdof_pelicun_module
 from MDOFModel.analysis import Collapse
 from MDOFModel.loss.PelicunLossAssessment import PelicunLossAssessment
+from pelicun.assessment import DLCalculationAssessment
 from tqdm.auto import tqdm
 
 from .components import (
+    MRF_IMK_NODE_COMPONENT_ID,
+    MRF_IMK_ROTATION_LIMIT_STATES,
     angle_rotation_edp_types,
     component_inventory,
     custom_angle_component_id,
     custom_angle_component_ids,
     custom_angle_components_for_mdof,
+    mrf_imk_node_component_ids,
+    mrf_imk_node_components_for_mdof,
+    mrf_imk_node_edp_groups,
+    mrf_imk_node_edp_types,
     sc_angle_component_ids,
     sc_angle_components_for_mdof,
     sc_angle_rotation_edp_types,
+    uses_mrf_imk_rotation_components,
     validate_standard_component_ids,
 )
 from .config import StudyConfig
@@ -52,16 +61,186 @@ OCCUPANCY_TO_MDOF = {
     "HOTEL": "HOTEL",
 }
 
+RAW_FEMA_REPAIR_COLUMN = "raw_fema_repair_consequence"
+FEMA_SOURCE_COMPONENT_COLUMN = "fema_source_component_id"
+
+
+def _truthy(value: object) -> bool:
+    """把自定义构件表中的布尔标记稳健转换为 bool。"""
+
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if value is None or pd.isna(value):
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "y"}
+
+
+def _is_missing(value: object) -> bool:
+    """判断 pelicun 数据库单元格是否为空值。"""
+
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+class ProjectPelicunLossAssessment(PelicunLossAssessment):
+    """项目专用 pelicun 适配器，用于保真写出 IMK 节点自定义后果函数。"""
+
+    def _build_custom_cmp_db(self, work_dir: Path, custom_cmp_df: pd.DataFrame) -> tuple[str, str]:
+        """写出自定义构件 fragility 和 consequence CSV。"""
+
+        if RAW_FEMA_REPAIR_COLUMN not in custom_cmp_df.columns or not custom_cmp_df[RAW_FEMA_REPAIR_COLUMN].map(_truthy).any():
+            return super()._build_custom_cmp_db(work_dir, custom_cmp_df)
+
+        seen_ids: dict[str, pd.Series] = {}
+        for _, row in custom_cmp_df.iterrows():
+            cid = str(row["cmp"])
+            if cid not in seen_ids:
+                seen_ids[cid] = row
+
+        assessment = DLCalculationAssessment({"PrintLog": False})
+        fema_fragility = assessment.get_default_data("FEMA P-58", "fragility")
+        fema_repair = assessment.get_default_data("FEMA P-58", "consequence_repair")
+
+        custom_frag = self._custom_fragility_frame(seen_ids, fema_fragility)
+        custom_repair = self._custom_repair_frame(seen_ids, fema_repair)
+
+        custom_frag_path = str(work_dir / "custom_fragility.csv")
+        custom_repair_path = str(work_dir / "custom_consequence_repair.csv")
+        custom_frag.to_csv(custom_frag_path)
+        custom_repair.to_csv(custom_repair_path)
+        return custom_frag_path, custom_repair_path
+
+    def _custom_fragility_frame(self, seen_ids: dict[str, pd.Series], fema_fragility: pd.DataFrame) -> pd.DataFrame:
+        """根据自定义构件表和 FEMA 源构件生成 fragility CSV。"""
+
+        max_ds = max(len(row["frag_theta_0"]) for row in seen_ids.values())
+        frag_cols = ["Incomplete", "Demand-Type", "Demand-Unit", "Demand-Offset", "Demand-Directional"]
+        for ds_i in range(1, max_ds + 1):
+            frag_cols += [f"LS{ds_i}-Family", f"LS{ds_i}-Theta_0", f"LS{ds_i}-Theta_1", f"LS{ds_i}-DamageStateWeights"]
+
+        frag_rows: dict[str, dict[str, object]] = {}
+        for cid, row in seen_ids.items():
+            edp = str(row["edp_type"]).upper()
+            if _truthy(row.get(RAW_FEMA_REPAIR_COLUMN, False)):
+                source = fema_fragility.loc[str(row[FEMA_SOURCE_COMPONENT_COLUMN])]
+                frag_row: dict[str, object] = {
+                    "Incomplete": source.get(("Incomplete", ""), 0),
+                    "Demand-Type": edp,
+                    "Demand-Unit": "unitless",
+                    "Demand-Offset": source.get(("Demand", "Offset"), int(row["demand_offset"])),
+                    "Demand-Directional": source.get(("Demand", "Directional"), int(row["demand_directional"])),
+                }
+                for ds_i in range(1, max_ds + 1):
+                    for field in ("Family", "Theta_0", "Theta_1", "DamageStateWeights"):
+                        value = source.get((f"LS{ds_i}", field), np.nan)
+                        if not _is_missing(value):
+                            frag_row[f"LS{ds_i}-{field}"] = value
+            else:
+                demand_type = mdof_pelicun_module._EDP_DEMAND_TYPE.get(edp, edp)
+                demand_unit = mdof_pelicun_module._EDP_DEMAND_UNIT.get(edp, "unitless")
+                frag_row = {
+                    "Incomplete": 0,
+                    "Demand-Type": demand_type,
+                    "Demand-Unit": demand_unit,
+                    "Demand-Offset": int(row["demand_offset"]),
+                    "Demand-Directional": int(row["demand_directional"]),
+                }
+                for ds_i, (theta_0, theta_1) in enumerate(zip(row["frag_theta_0"], row["frag_theta_1"]), start=1):
+                    frag_row[f"LS{ds_i}-Family"] = "lognormal"
+                    frag_row[f"LS{ds_i}-Theta_0"] = float(theta_0)
+                    frag_row[f"LS{ds_i}-Theta_1"] = float(theta_1)
+            frag_rows[cid] = frag_row
+
+        custom_frag = pd.DataFrame(frag_rows).T
+        custom_frag.index.name = "ID"
+        for column in frag_cols:
+            if column not in custom_frag.columns:
+                custom_frag[column] = np.nan
+        return custom_frag[frag_cols]
+
+    def _custom_repair_frame(self, seen_ids: dict[str, pd.Series], fema_repair: pd.DataFrame) -> pd.DataFrame:
+        """根据自定义构件表和 FEMA 源构件生成 repair consequence CSV。"""
+
+        max_ds = max(len(row["cost_theta_0"]) for row in seen_ids.values())
+        repair_cols = ["Incomplete", "Quantity-Unit", "DV-Unit"]
+        for ds_i in range(1, max_ds + 1):
+            repair_cols += [f"DS{ds_i}-Family", f"DS{ds_i}-Theta_0", f"DS{ds_i}-Theta_1", f"DS{ds_i}-LongLeadTime"]
+
+        repair_rows: dict[str, dict[str, object]] = {}
+        for cid, row in seen_ids.items():
+            if _truthy(row.get(RAW_FEMA_REPAIR_COLUMN, False)):
+                self._add_raw_fema_repair_rows(repair_rows, cid, str(row[FEMA_SOURCE_COMPONENT_COLUMN]), fema_repair, max_ds)
+            else:
+                self._add_numeric_custom_repair_rows(repair_rows, cid, row)
+
+        custom_repair = pd.DataFrame(repair_rows).T
+        custom_repair.index.name = "ID"
+        for column in repair_cols:
+            if column not in custom_repair.columns:
+                custom_repair[column] = np.nan
+        return custom_repair[repair_cols]
+
+    def _add_raw_fema_repair_rows(
+        self,
+        repair_rows: dict[str, dict[str, object]],
+        cid: str,
+        source_id: str,
+        fema_repair: pd.DataFrame,
+        max_ds: int,
+    ) -> None:
+        """把 FEMA P-58 源构件的 Cost/Time 后果函数复制到自定义构件 ID。"""
+
+        for dv in ("Cost", "Time"):
+            source = fema_repair.loc[(source_id, dv)]
+            row: dict[str, object] = {
+                "Incomplete": source.get(("Incomplete", ""), 0),
+                "Quantity-Unit": source.get(("Quantity", "Unit"), "1 EA"),
+                "DV-Unit": source.get(("DV", "Unit"), "USD_2011" if dv == "Cost" else "worker_day"),
+            }
+            for ds_i in range(1, max_ds + 1):
+                for field in ("Family", "Theta_0", "Theta_1", "LongLeadTime"):
+                    value = source.get((f"DS{ds_i}", field), np.nan)
+                    if not _is_missing(value):
+                        row[f"DS{ds_i}-{field}"] = value
+            repair_rows[f"{cid}-{dv}"] = row
+
+    def _add_numeric_custom_repair_rows(self, repair_rows: dict[str, dict[str, object]], cid: str, row: pd.Series) -> None:
+        """按 MDOFModel 原有数值格式写出普通自定义构件后果函数。"""
+
+        qty_unit = str(row.get("Units", "ea")).upper()
+        for dv, theta_0_values, theta_1_values, dv_unit in [
+            ("Cost", row["cost_theta_0"], row["cost_theta_1"], "USD_2011"),
+            ("Time", row["time_theta_0"], row["time_theta_1"], "worker_day"),
+        ]:
+            repair_row: dict[str, object] = {
+                "Incomplete": 0,
+                "Quantity-Unit": f"1 {qty_unit}",
+                "DV-Unit": dv_unit,
+            }
+            for ds_i, (theta_0, theta_1) in enumerate(zip(theta_0_values, theta_1_values), start=1):
+                theta_1 = float(theta_1)
+                repair_row[f"DS{ds_i}-Family"] = "lognormal" if theta_1 > 0.0 else "deterministic"
+                repair_row[f"DS{ds_i}-Theta_0"] = float(theta_0)
+                if theta_1 > 0.0:
+                    repair_row[f"DS{ds_i}-Theta_1"] = theta_1
+                if dv == "Time":
+                    repair_row[f"DS{ds_i}-LongLeadTime"] = 0
+            repair_rows[f"{cid}-{dv}"] = repair_row
+
 
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_ida2d_bidir_{config.model_variant}_cost_time_irrep_v3"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_{config.model_variant}_cost_time_irrep_v4"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
     """返回指定体系在损失评估中需要的自定义角钢 EDP 子集。"""
 
+    if uses_mrf_imk_rotation_components(config, system):
+        return mrf_imk_node_edp_types(config)
     if system == "angle_mrf":
         return angle_rotation_edp_types(config)
     if system == "model_SC_angle_mrf":
@@ -77,6 +256,8 @@ def _custom_components_for_system(
 ) -> pd.DataFrame | None:
     """返回指定体系需要送入 pelicun 的自定义角钢构件表。"""
 
+    if uses_mrf_imk_rotation_components(config, system):
+        return mrf_imk_node_components_for_mdof(config)
     if system == "angle_mrf":
         return custom_angle_components_for_mdof(config, angle_cost_factor, angle_time_factor)
     if system == "model_SC_angle_mrf":
@@ -104,6 +285,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
             "angle_cost_factor_scenarios": config.loss.angle_cost_factor_scenarios,
             "angle_time_factor_scenarios": config.loss.angle_time_factor_scenarios,
             "samples_per_case": config.loss.samples_per_case,
+            "use_mrf_imk_rotation_components": config.loss.use_mrf_imk_rotation_components,
         },
         "components": {
             system: [
@@ -131,6 +313,18 @@ def _loss_config_signature(config: StudyConfig) -> str:
             "cost_beta": config.custom_angle.cost_beta,
             "time_beta": config.custom_angle.time_beta,
         },
+        "mrf_imk_rotation_nodes": {
+            "component_id": MRF_IMK_NODE_COMPONENT_ID,
+            "limit_states": list(MRF_IMK_ROTATION_LIMIT_STATES),
+            "node_groups": [
+                {
+                    "edp_type": edp_type,
+                    "base_edp_types": list(base_edp_types),
+                    "fema_source_component_id": source_id,
+                }
+                for edp_type, base_edp_types, source_id, _ in mrf_imk_node_edp_groups(config)
+            ],
+        },
     }
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
@@ -152,6 +346,60 @@ def _expand_component_locations(location: str, config: StudyConfig) -> list[str]
     start, end = [int(value) for value in text.split("--", maxsplit=1)]
     end = min(end, config.num_stories)
     return [str(story) for story in range(start, end + 1)]
+
+
+def _parse_mdof_array(value: object) -> np.ndarray:
+    """把 MDOFModel CSV 中的数组字段还原为浮点数组。"""
+
+    if isinstance(value, str):
+        text = value.strip().strip("[]").replace(",", " ")
+        return np.fromstring(text, sep=" ")
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return np.asarray(value, dtype=float)
+    if pd.isna(value):
+        return np.array([], dtype=float)
+    return np.asarray([float(value)], dtype=float)
+
+
+def _array_to_mdof_text(values: np.ndarray) -> str:
+    """把数组写成 MDOFModel 可解析的 CSV 文本格式。"""
+
+    array = np.asarray(values, dtype=float)
+    return "[" + " ".join(f"{value:.10g}" for value in array) + "]"
+
+
+def _combine_rotation_arrays(values: list[object], expected_size: int) -> np.ndarray:
+    """对同一物理节点相邻梁端的转角数组逐层取最大绝对值。"""
+
+    combined = np.zeros(expected_size, dtype=float)
+    for value in values:
+        array = np.abs(_parse_mdof_array(value))
+        if array.size == 0:
+            continue
+        size = min(expected_size, array.size)
+        combined[:size] = np.maximum(combined[:size], array[:size])
+    return combined
+
+
+def _add_mrf_imk_node_demand_columns(config: StudyConfig, system: str, frame: pd.DataFrame) -> pd.DataFrame:
+    """为普通 MRF 损失分析派生 5 个物理 IMK 节点的转角需求列。"""
+
+    if not uses_mrf_imk_rotation_components(config, system) or frame.empty:
+        return frame
+    derived = frame.copy()
+    for edp_type, base_edp_types, _, _ in mrf_imk_node_edp_groups(config):
+        if len(base_edp_types) == 1:
+            continue
+        for suffix in ("_X", "_Y"):
+            output_column = f"{edp_type}{suffix}"
+            input_columns = [f"{base_edp}{suffix}" for base_edp in base_edp_types]
+            if output_column in derived.columns or not all(column in derived.columns for column in input_columns):
+                continue
+            derived[output_column] = [
+                _array_to_mdof_text(_combine_rotation_arrays([row[column] for column in input_columns], config.num_stories))
+                for _, row in derived.iterrows()
+            ]
+    return derived
 
 
 def _structural_cmp_for_mdof(config: StudyConfig, system: str) -> pd.DataFrame:
@@ -190,6 +438,9 @@ def _system_ida_csv(config: StudyConfig, ida: pd.DataFrame, system: str, output_
 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / "IDA_results.csv"
+    system_ida = ida.loc[ida["system"] == system].copy()
+    system_ida = _add_mrf_imk_node_demand_columns(config, system, system_ida)
+    custom_edp_types = _custom_angle_edp_types_for_system(config, system)
     if {"MaxDrift_X", "MaxDrift_Y", "EQRecord_X", "EQRecord_Y"}.issubset(ida.columns):
         mdof_columns = [
             "IM",
@@ -212,10 +463,10 @@ def _system_ida_csv(config: StudyConfig, ida: pd.DataFrame, system: str, output_
             "tCurrent_Y",
             "TotalTime",
         ]
-        for edp_type in angle_rotation_edp_types(config):
+        for edp_type in custom_edp_types:
             for suffix in ("_X", "_Y"):
                 column = f"{edp_type}{suffix}"
-                if column in ida.columns:
+                if column in system_ida.columns:
                     mdof_columns.append(column)
     else:
         mdof_columns = [
@@ -231,11 +482,11 @@ def _system_ida_csv(config: StudyConfig, ida: pd.DataFrame, system: str, output_
             "tCurrent",
             "TotalTime",
         ]
-        for edp_type in angle_rotation_edp_types(config):
-            if edp_type in ida.columns:
+        for edp_type in custom_edp_types:
+            if edp_type in system_ida.columns:
                 mdof_columns.append(edp_type)
-    available_columns = [column for column in mdof_columns if column in ida.columns]
-    ida.loc[ida["system"] == system, available_columns].to_csv(path, index=False, encoding="utf-8-sig")
+    available_columns = [column for column in mdof_columns if column in system_ida.columns]
+    system_ida.loc[:, available_columns].to_csv(path, index=False, encoding="utf-8-sig")
     return path
 
 
@@ -315,6 +566,9 @@ def pelicun_case_output_dir(
     irreparable_residual_drift_ratio: float | None = None,
 ) -> Path:
     """返回当前命名规则下的 pelicun 单个损失工况输出目录。"""
+
+    if uses_mrf_imk_rotation_components(config, system) and config.model_variant != "imk":
+        raise ValueError("loss.use_mrf_imk_rotation_components 只能在 model_variant='imk' 的普通 MRF 中使用。")
 
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
     if irreparable_residual_drift_ratio is not None:
@@ -412,7 +666,7 @@ def _explicit_structural_component_ids(config: StudyConfig, system: str) -> set[
     structural_ids = {
         component.component_id
         for component in component_inventory(config, system)
-        if component.category in {"structural", "replaceable_angle"}
+        if component.category in {"structural", "replaceable_angle", "mrf_imk_rotation_node"}
     }
     if system == "angle_mrf":
         structural_ids.add(custom_angle_component_id(config))
@@ -420,6 +674,9 @@ def _explicit_structural_component_ids(config: StudyConfig, system: str) -> set[
     elif system == "model_SC_angle_mrf":
         structural_ids.add(custom_angle_component_id(config))
         structural_ids.update(sc_angle_component_ids(config))
+    elif uses_mrf_imk_rotation_components(config, system):
+        structural_ids.add(MRF_IMK_NODE_COMPONENT_ID)
+        structural_ids.update(mrf_imk_node_component_ids(config))
     return structural_ids
 
 
@@ -723,6 +980,9 @@ def _run_system_loss(
     倒塌易损性拟合，避免增量损失计算时只用新增小震点导致倒塌参数失真。
     """
 
+    if uses_mrf_imk_rotation_components(config, system) and config.model_variant != "imk":
+        raise ValueError("loss.use_mrf_imk_rotation_components 只能在 model_variant='imk' 的普通 MRF 中使用。")
+
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
     collapse_source = collapse_ida if collapse_ida is not None else ida
     ida_csv = _system_ida_csv(config, collapse_source, system, output_root)
@@ -741,7 +1001,7 @@ def _run_system_loss(
     struct_cmp = _structural_cmp_for_mdof(config, system)
     frames: list[pd.DataFrame] = []
 
-    assessments: dict[float, PelicunLossAssessment] = {}
+    assessments: dict[float, ProjectPelicunLossAssessment] = {}
     case_rows: list[tuple[float, float, float, float]] = []
     for im_value in sorted(ida.loc[ida["system"] == system, "IM_g"].astype(float).unique()):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
@@ -762,7 +1022,7 @@ def _run_system_loss(
     ):
         ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
         if irreparable_ratio not in assessments:
-            assessments[irreparable_ratio] = PelicunLossAssessment(
+            assessments[irreparable_ratio] = ProjectPelicunLossAssessment(
                 NumOfStories=config.num_stories,
                 FloorArea_sqft=config.building.story_area_m2 * M2_TO_FT2,
                 OccupancyType=_mdof_occupancy(config),

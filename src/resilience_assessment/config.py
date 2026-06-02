@@ -64,6 +64,7 @@ class LossConfig:
     angle_time_factor_scenarios: list[float]
     rng_seed: int
     samples_per_case: int
+    use_mrf_imk_rotation_components: bool
 
     @property
     def irreparable_residual_drift_ratio(self) -> float:
@@ -232,6 +233,7 @@ def load_config(path: Path) -> StudyConfig:
         angle_time_factor_scenarios=[float(v) for v in loss_raw.get("angle_time_factor_scenarios", [1.0])],
         rng_seed=int(loss_raw.get("rng_seed", 20260512)),
         samples_per_case=int(loss_raw.get("samples_per_case", 500)),
+        use_mrf_imk_rotation_components=bool(loss_raw.get("use_mrf_imk_rotation_components", True)),
     )
     return StudyConfig(
         num_stories=int(raw["num_stories"]),
