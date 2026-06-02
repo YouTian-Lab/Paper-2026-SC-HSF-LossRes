@@ -20,7 +20,7 @@ import pandas as pd
 from .config import StudyConfig
 from .ida import create_general_model_wrapper
 from .models.imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters
-from .models.model_SC_angle_mrf import build_sc_zero_length_rotational_hinge
+from .models import model_SC_angle_mrf as sc_angle_model
 from .models.opensees_common import (
     ES,
     FY,
@@ -48,6 +48,20 @@ from .utils import project_root
 
 HINGE_HYSTERESIS_STORY = 1
 HINGE_HYSTERESIS_BAY = 2
+SC_NODE_PT_AREA_MM2 = 3129.0
+SC_NODE_PT_MODULUS_MPA = 198000.0
+SC_NODE_PT_INITIAL_STRESS_MPA = {
+    1: 550.0,
+    2: 550.0,
+    3: 500.0,
+    4: 500.0,
+    5: 450.0,
+    6: 450.0,
+}
+SC_NODE_PT_EFFECTIVE_LENGTH_MM = 7500.0
+SC_NODE_PT_LEVER_ARM_MM = 450.0
+SC_NODE_GAP_OPENING_FACTOR = 0.25
+SC_NODE_POST_CENTERING_STIFFNESS_RATIO = 0.08
 
 
 def _figure_from_general_model_wrapper(path: Path) -> None:
@@ -285,23 +299,51 @@ def _representative_angle_hysteresis() -> pd.DataFrame:
 
 
 def _representative_sc_angle_hysteresis() -> pd.DataFrame:
-    """计算 SC angle 代表性节点的多圈弯矩-转角滞回响应。"""
+    """计算 SC angle 完整节点的多圈弯矩-转角滞回响应。"""
 
     story = HINGE_HYSTERESIS_STORY
 
     def define_spring(mat_tag: int, element_tag: int, node_i: int, node_j: int) -> None:
-        """在单自由度试件中定义 SC 节点零长度转动弹簧。"""
+        """在单自由度试件中定义 SC 完整节点等效转动材料。
 
-        build_sc_zero_length_rotational_hinge(
-            mat_tag=mat_tag,
-            element_tag=element_tag,
-            node_i=node_i,
-            node_j=node_j,
-            story=story,
+        完整节点由预应力筋提供的回中分支和角钢/摩擦耗能分支共同组成。这里保留
+        `model_SC_angle_mrf` 中代表性转动耗能弹簧的参数，并用同一模型中的 PT
+        筋参数等效为 SelfCentering 转动分支，从而让图件展示完整节点总响应。
+        """
+
+        dissipative_mat_tag = mat_tag + 100
+        centering_mat_tag = mat_tag + 200
+        hinge_yield_moment, hinge_stiffness = sc_angle_model.SC_ROTATIONAL_MATERIALS[int(story)]
+        pt_axial_stiffness = SC_NODE_PT_MODULUS_MPA * SC_NODE_PT_AREA_MM2 / SC_NODE_PT_EFFECTIVE_LENGTH_MM
+        pt_rotational_stiffness = pt_axial_stiffness * SC_NODE_PT_LEVER_ARM_MM**2
+        pt_initial_force = SC_NODE_PT_INITIAL_STRESS_MPA[int(story)] * SC_NODE_PT_AREA_MM2
+        activation_moment = SC_NODE_GAP_OPENING_FACTOR * pt_initial_force * SC_NODE_PT_LEVER_ARM_MM
+
+        # 耗能分支沿用 SC 模型中的角钢/摩擦代表性转动弹簧，提供旗帜型曲线的耗能宽度。
+        ops.uniaxialMaterial(
+            "Steel02",
+            dissipative_mat_tag,
+            hinge_yield_moment,
+            hinge_stiffness,
+            0.01,
+            38.0,
+            0.965,
+            0.15,
         )
+        # 回中分支按 PT 筋等效转动刚度和开缝激活弯矩定义，用来代表完整节点的自复位能力。
+        ops.uniaxialMaterial(
+            "SelfCentering",
+            centering_mat_tag,
+            pt_rotational_stiffness,
+            SC_NODE_POST_CENTERING_STIFFNESS_RATIO * pt_rotational_stiffness,
+            activation_moment,
+            1.0,
+        )
+        ops.uniaxialMaterial("Parallel", mat_tag, dissipative_mat_tag, centering_mat_tag)
+        ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
 
     response = _run_single_spring_protocol(define_spring)
-    response["model"] = "SC angle node"
+    response["model"] = "SC complete node"
     return response
 
 
@@ -331,7 +373,7 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
     model_colors = {
         "IMK beam hinge": _system_color("mrf"),
         "Replaceable-angle hinge": _system_color("angle_mrf"),
-        "SC angle node": _system_color("model_SC_angle_mrf"),
+        "SC complete node": _system_color("model_SC_angle_mrf"),
     }
     for ax, (_, group) in zip(axes, hysteresis.groupby("model", sort=False)):
         model = str(group["model"].iloc[0])
