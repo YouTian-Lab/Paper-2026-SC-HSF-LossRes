@@ -821,6 +821,41 @@ def _draw_rotation_boxes(ax: plt.Axes, grouped: pd.core.groupby.DataFrameGroupBy
     return data_max
 
 
+def _rotation_boxplot_sample_values(frame: pd.DataFrame, panels: list[tuple[str, str]]) -> np.ndarray:
+    """汇总当前箱线图所有分面的有限转角样本，用于统一计算纵轴范围。"""
+
+    samples: list[np.ndarray] = []
+    for _, column in panels:
+        if column not in frame.columns:
+            continue
+        values = pd.to_numeric(frame[column], errors="coerce").abs().dropna().to_numpy(dtype=float)
+        values = values[np.isfinite(values)]
+        if values.size:
+            samples.append(values)
+    if not samples:
+        return np.asarray([], dtype=float)
+    return np.concatenate(samples)
+
+
+def _rotation_boxplot_y_max(frame: pd.DataFrame, panels: list[tuple[str, str]], limit_states: list[float]) -> float:
+    """根据 98% 分位和损伤阈值计算节点转角箱线图的紧凑纵轴上限。"""
+
+    values = _rotation_boxplot_sample_values(frame, panels)
+    limit_floor = max([*limit_states, 1.0e-6]) * 1.20
+    if values.size == 0:
+        return limit_floor
+
+    data_max = float(np.max(values))
+    quantile_value = float(np.quantile(values, 0.98))
+    full_y_max = max(data_max, limit_floor) * 1.08
+    compact_y_max = max(quantile_value * 1.15, limit_floor)
+
+    # 只有最大值明显脱离主体分布时才压缩纵轴，避免普通高值被误判为离群点。
+    if quantile_value > 0.0 and data_max > quantile_value * 1.30 and compact_y_max < full_y_max * 0.95:
+        return compact_y_max
+    return full_y_max
+
+
 def _story_rotation_boxplot_data(config: StudyConfig, system_ida: pd.DataFrame) -> list[tuple[str, str]]:
     """整理按楼层汇总的节点转角箱线图列。"""
 
@@ -878,12 +913,11 @@ def _plot_rotation_boxplot_panels(
     limit_states = _angle_limit_state_values(config)
     fig, axes = _rotation_boxplot_axes(len(panels))
     grouped = frame.groupby("IM_g")
-    data_max = 0.0
     legend_handles: list[Line2D] = []
     cols = int(round(len(axes) / max(int(np.ceil(len(axes) / 4)), 1))) if len(axes) > 4 else min(len(axes), 2)
     for panel_index, (ax, (panel_title, column)) in enumerate(zip(axes, panels)):
         # 每个分面对应一个楼层或一个节点位置，箱线图样本来自不同地震波记录。
-        data_max = max(data_max, _draw_rotation_boxes(ax, grouped, column, im_values, color))
+        _draw_rotation_boxes(ax, grouped, column, im_values, color)
         legend_handles = _draw_angle_limit_state_lines(ax, limit_states)
         show_xticks = len(panels) <= 4 or panel_index >= len(axes) - max(cols, 1)
         _format_rotation_boxplot_axis(ax, im_values, panel_title, show_xticks=show_xticks)
@@ -891,16 +925,30 @@ def _plot_rotation_boxplot_panels(
     for ax in axes[len(panels) :]:
         ax.set_visible(False)
 
-    y_max = max([data_max, *limit_states, 1.0e-6]) * 1.08
+    y_max = _rotation_boxplot_y_max(frame, panels, limit_states)
     for ax in axes[: len(panels)]:
         ax.set_ylim(0.0, y_max)
 
-    fig.suptitle(f"{_system_label(system)} {title_suffix}", fontsize=DEFAULT_FONT_SIZE_PT, y=0.98)
-    fig.text(0.5, 0.045, r"$S_a(T_1)$ (g)", ha="center", va="center")
+    left_margin = 0.08
+    right_margin = 0.82 if legend_handles else 0.99
+    plot_center_x = (left_margin + right_margin) * 0.5
+    fig.suptitle(f"{_system_label(system)} {title_suffix}", fontsize=DEFAULT_FONT_SIZE_PT, x=plot_center_x, y=0.98)
+    fig.text(plot_center_x, 0.045, r"$S_a(T_1)$ (g)", ha="center", va="center")
     fig.text(0.012, 0.52, "Peak rotation (rad)", ha="center", va="center", rotation="vertical")
     if legend_handles:
-        fig.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, 0.935), ncol=len(legend_handles), frameon=False)
-    fig.subplots_adjust(left=0.08, right=0.99, bottom=0.16, top=0.84, wspace=0.12, hspace=0.32)
+        fig.legend(
+            handles=legend_handles,
+            loc="upper left",
+            bbox_to_anchor=(0.845, 0.975),
+            ncol=1,
+            frameon=False,
+            fontsize=7.2,
+            handlelength=1.25,
+            handletextpad=0.35,
+            labelspacing=0.20,
+            borderaxespad=0.0,
+        )
+    fig.subplots_adjust(left=left_margin, right=right_margin, bottom=0.16, top=0.86, wspace=0.16, hspace=0.34)
     _save(fig, out / filename, tight_layout=False, bbox_inches="tight")
 
 

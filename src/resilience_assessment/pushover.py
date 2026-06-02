@@ -37,7 +37,6 @@ from .plots import (
     _lighten,
     _save,
     _style,
-    _subplots,
     _system_color,
     _system_line_style,
     _system_label,
@@ -398,6 +397,26 @@ def _fallback_base_shear(wrapper, roof_disp: np.ndarray, config: StudyConfig) ->
     return load_factor * pattern_sum
 
 
+def _first_story_pushover_response(wrapper, config: StudyConfig, n_step: int) -> tuple[np.ndarray, np.ndarray]:
+    """提取首层位移和首层层间位移角，供底层力-变形曲线使用。"""
+
+    story_height = float(config.story_heights_mm[0]) if config.story_heights_mm else 0.0
+    displacement = np.asarray(wrapper.NodeDispHistory.get(1, []), dtype=float)
+    drift = np.asarray(wrapper.DriftHistory.get(1, []), dtype=float)
+
+    # 不同 MDOFModel 版本可能只保存其中一个历史量，这里按首层层高互相补齐。
+    if drift.size == 0 and displacement.size and story_height > 0.0:
+        drift = displacement / story_height
+    if displacement.size == 0 and drift.size and story_height > 0.0:
+        displacement = drift * story_height
+
+    if displacement.size == 0:
+        displacement = np.zeros(n_step)
+    if drift.size == 0:
+        drift = np.zeros(n_step)
+    return displacement[:n_step], drift[:n_step]
+
+
 def _run_system_cyclic_pushover(config: StudyConfig, system: str) -> pd.DataFrame:
     """对单个结构体系运行一圈静力推覆滞回分析并返回力-位移时程。"""
 
@@ -421,9 +440,17 @@ def _run_system_cyclic_pushover(config: StudyConfig, system: str) -> pd.DataFram
     n_step = int(min(len(roof_disp), len(base_shear)))
     roof_disp = roof_disp[:n_step]
     base_shear = base_shear[:n_step]
+    first_story_disp, first_story_drift = _first_story_pushover_response(wrapper, config, n_step)
+    n_step = int(min(n_step, len(first_story_disp), len(first_story_drift)))
+    roof_disp = roof_disp[:n_step]
+    base_shear = base_shear[:n_step]
+    first_story_disp = first_story_disp[:n_step]
+    first_story_drift = first_story_drift[:n_step]
 
     rows = []
-    for step, (disp, shear) in enumerate(zip(roof_disp, base_shear)):
+    for step, (disp, shear, first_disp, first_drift) in enumerate(
+        zip(roof_disp, base_shear, first_story_disp, first_story_drift)
+    ):
         rows.append(
             {
                 "system": system,
@@ -431,6 +458,9 @@ def _run_system_cyclic_pushover(config: StudyConfig, system: str) -> pd.DataFram
                 "roof_displacement_mm": float(disp),
                 "roof_drift_ratio": float(disp / total_height) if total_height > 0.0 else 0.0,
                 "base_shear_kN": float(shear / 1000.0),
+                "first_story_displacement_mm": float(first_disp),
+                "first_story_drift_ratio": float(first_drift),
+                "first_story_shear_kN": float(shear / 1000.0),
                 "base_shear_coefficient": float(shear / wrapper.TotalWeight) if wrapper.TotalWeight > 0.0 else 0.0,
                 "success": not bool(failed),
                 "final_displacement_mm": float(final_disp),
@@ -441,7 +471,7 @@ def _run_system_cyclic_pushover(config: StudyConfig, system: str) -> pd.DataFram
 
 
 def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
-    """绘制两个结构体系的基底剪力-屋顶位移滞回曲线。"""
+    """绘制屋顶位移和首层层间位移角对应的推覆滞回曲线。"""
 
     if pushover.empty:
         return
@@ -450,28 +480,49 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
         if old_path.exists():
             old_path.unlink()
     _style()
-    fig, ax = _subplots()
+    fig, axes = plt.subplots(1, 2, figsize=WIDE_FIGURE_SIZE_IN, sharey=True)
     for system, group in pushover.groupby("system"):
         group = group.sort_values("step")
         color = _system_color(system)
-        ax.plot(
+        line_style = _system_line_style(system)
+        marker = _system_marker(system)
+        markevery = max(len(group) // 18, 1)
+        axes[0].plot(
             group["roof_displacement_mm"],
             group["base_shear_kN"],
             color=color,
             linewidth=1.25,
-            linestyle=_system_line_style(system),
-            marker=_system_marker(system),
-            markevery=max(len(group) // 18, 1),
+            linestyle=line_style,
+            marker=marker,
+            markevery=markevery,
             markeredgecolor=_darken(color, 0.45),
             markeredgewidth=0.35,
             label=_system_label(system),
         )
-    ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
-    ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
-    ax.set_xlabel("Roof displacement (mm)")
-    ax.set_ylabel("Base shear (kN)")
-    ax.legend(loc="best")
-    _save(fig, out / "8_cyclic_pushover_curve.pdf")
+        axes[1].plot(
+            group["first_story_drift_ratio"] * 100.0,
+            group["first_story_shear_kN"],
+            color=color,
+            linewidth=1.25,
+            linestyle=line_style,
+            marker=marker,
+            markevery=markevery,
+            markeredgecolor=_darken(color, 0.45),
+            markeredgewidth=0.35,
+            label=_system_label(system),
+        )
+    for ax in axes:
+        ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
+        ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
+    axes[0].set_title("Roof response")
+    axes[0].set_xlabel("Roof displacement (mm)")
+    axes[0].set_ylabel("Base shear (kN)")
+    axes[1].set_title("First-story response")
+    axes[1].set_xlabel("First-story drift ratio (%)")
+    axes[1].set_ylabel("First-story shear (kN)")
+    axes[0].legend(loc="best")
+    fig.subplots_adjust(left=0.08, right=0.98, bottom=0.17, top=0.88, wspace=0.16)
+    _save(fig, out / "8_cyclic_pushover_curve.pdf", tight_layout=False)
 
 
 def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:
