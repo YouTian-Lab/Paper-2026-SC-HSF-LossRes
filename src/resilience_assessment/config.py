@@ -10,6 +10,20 @@ MODEL_VARIANTS = {"imk", "original"}
 
 
 @dataclass(frozen=True)
+class HazardCodeConfig:
+    """中国规范谱危险性分析参数。
+
+    这些参数用于按同一场地条件生成各结构自周期下的三水准 Sa 锚点。
+    """
+
+    seismic_design_level: str
+    eq_group: str
+    site_class: str
+    damping_ratio: float
+    level_map: dict[str, str]
+
+
+@dataclass(frozen=True)
 class BuildingConfig:
     """建筑基本信息，用于构件数量、替换费用和替换工期估计。"""
 
@@ -135,6 +149,7 @@ class StudyConfig:
     ida_analysis_delta_t: float | str
     ida_im_values_g: list[float]
     hazard_return_periods_year: dict[str, float]
+    hazard_code: HazardCodeConfig
     building: BuildingConfig
     components: ComponentConfig
     custom_angle: CustomAngleConfig
@@ -235,6 +250,20 @@ def load_config(path: Path) -> StudyConfig:
         samples_per_case=int(loss_raw.get("samples_per_case", 500)),
         use_mrf_imk_rotation_components=bool(loss_raw.get("use_mrf_imk_rotation_components", True)),
     )
+    hazard_code_raw = raw.get("hazard_code", {})
+    hazard_code = HazardCodeConfig(
+        seismic_design_level=str(hazard_code_raw.get("seismic_design_level", "8")),
+        eq_group=str(hazard_code_raw.get("eq_group", "2")),
+        site_class=str(hazard_code_raw.get("site_class", "2")),
+        damping_ratio=float(hazard_code_raw.get("damping_ratio", 0.05)),
+        level_map={
+            str(key): str(value)
+            for key, value in hazard_code_raw.get(
+                "level_map",
+                {"SLE": "minor", "DBE": "medium", "MCE": "major"},
+            ).items()
+        },
+    )
     return StudyConfig(
         num_stories=int(raw["num_stories"]),
         story_heights_mm=[float(v) for v in raw["story_heights_mm"]],
@@ -248,6 +277,7 @@ def load_config(path: Path) -> StudyConfig:
         ida_analysis_delta_t=_parse_ida_analysis_delta_t(raw.get("ida_analysis_delta_t", "AsInRecord")),
         ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
+        hazard_code=hazard_code,
         building=BuildingConfig(**raw["building"]),
         components=components,
         custom_angle=custom_angle,

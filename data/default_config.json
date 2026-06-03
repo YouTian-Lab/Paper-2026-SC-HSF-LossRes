@@ -15,6 +15,17 @@
     "DBE": 475,
     "MCE": 2475
   },
+  "hazard_code": {
+    "seismic_design_level": "8",
+    "eq_group": "2",
+    "site_class": "2",
+    "damping_ratio": 0.05,
+    "level_map": {
+      "SLE": "minor",
+      "DBE": "medium",
+      "MCE": "major"
+    }
+  },
   "building": {
     "occupancy": "RES3",
     "story_area_m2": 432.0,

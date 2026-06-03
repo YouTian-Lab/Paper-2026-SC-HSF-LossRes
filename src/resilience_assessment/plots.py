@@ -769,18 +769,45 @@ def plot_hazard(config: StudyConfig, out: Path) -> None:
         return
     curve = pd.read_csv(curve_path)
     anchors = pd.read_csv(anchors_path)
+    curve = _filter_configured_systems(curve, config)
+    anchors = _filter_configured_systems(anchors, config)
     _style()
     fig, ax = _subplots()
-    ax.loglog(curve["sa_g"], curve["annual_frequency"], color=_darken(BASE_COLORS["green"], 0.50), linewidth=1.35)
-    ax.scatter(
-        anchors["sa_g"],
-        anchors["annual_frequency"],
-        color=BASE_COLORS["gold"],
-        edgecolor=_darken(BASE_COLORS["gold"], 0.45),
-        linewidth=0.35,
-        s=20,
-        zorder=3,
-    )
+    if "system" in curve.columns:
+        systems = _configured_systems(config, curve["system"])
+        for system in systems:
+            system_curve = curve[curve["system"].astype(str) == system].sort_values("sa_g")
+            system_anchors = anchors[anchors["system"].astype(str) == system] if "system" in anchors.columns else anchors
+            color = _system_color(system)
+            ax.loglog(
+                system_curve["sa_g"],
+                system_curve["annual_frequency"],
+                color=color,
+                linestyle=_system_line_style(system),
+                linewidth=1.35,
+                label=_system_label(system),
+            )
+            ax.scatter(
+                system_anchors["sa_g"],
+                system_anchors["annual_frequency"],
+                color=color,
+                edgecolor=_darken(color, 0.45),
+                linewidth=0.35,
+                s=20,
+                zorder=3,
+            )
+        ax.legend(loc="best", fontsize=8)
+    else:
+        ax.loglog(curve["sa_g"], curve["annual_frequency"], color=_darken(BASE_COLORS["green"], 0.50), linewidth=1.35)
+        ax.scatter(
+            anchors["sa_g"],
+            anchors["annual_frequency"],
+            color=BASE_COLORS["gold"],
+            edgecolor=_darken(BASE_COLORS["gold"], 0.45),
+            linewidth=0.35,
+            s=20,
+            zorder=3,
+        )
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
     _format_annual_frequency_axis(ax, config)
     _save(fig, out / "13_hazard_curve.pdf")
@@ -813,7 +840,7 @@ def _grouped_bar_layout(system_count: int) -> tuple[float, np.ndarray]:
     return width, offsets
 
 
-def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
+def _add_return_period_lines(ax: plt.Axes, im_values: list[float], config: StudyConfig | None = None) -> None:
     """在维修损失柱状图中标出小震、中震和大震对应的 Sa 位置。"""
 
     anchors_path = project_root() / "results" / "hazard_anchors.csv"
@@ -822,6 +849,8 @@ def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
     anchors = pd.read_csv(anchors_path)
     if not {"sa_g", "annual_frequency"}.issubset(anchors.columns):
         return
+    if config is not None:
+        anchors = _filter_configured_systems(anchors, config)
     y_top = ax.get_ylim()[1]
     for _, row in anchors.sort_values("sa_g").iterrows():
         annual_frequency = float(row["annual_frequency"])
@@ -829,18 +858,23 @@ def _add_return_period_lines(ax: plt.Axes, im_values: list[float]) -> None:
             continue
         x_pos = _bar_axis_position(float(row["sa_g"]), im_values)
         label = f"{int(round(1.0 / annual_frequency))}-year"
-        ax.axvline(x_pos, color="#777777", linestyle=(0, (3, 3)), linewidth=0.8, zorder=0)
+        color = "#777777"
+        if "system" in row.index:
+            system = str(row["system"])
+            label = f"{_short_system_label(system)} {label}"
+            color = _darken(_system_color(system), 0.35)
+        ax.axvline(x_pos, color=color, linestyle=(0, (3, 3)), linewidth=0.75, alpha=0.70, zorder=0)
         ax.text(
             x_pos,
-            0.97,
+            -0.10,
             label,
             rotation=90,
             ha="center",
             va="top",
             fontsize=7,
-            color="#666666",
+            color=color,
             transform=ax.get_xaxis_transform(),
-            clip_on=True,
+            clip_on=False,
         )
     ax.set_ylim(0.0, y_top)
 
@@ -1405,7 +1439,11 @@ def _component_label(component_id: str) -> str:
     return text
 
 
-def _design_level_targets(config: StudyConfig, im_values: list[float]) -> list[dict[str, float | str]]:
+def _design_level_targets(
+    config: StudyConfig,
+    im_values: list[float],
+    system: str | None = None,
+) -> list[dict[str, float | str]]:
     """读取危险性锚点，并匹配最接近的已有损失 IM 点。"""
 
     anchors_path = project_root() / "results" / "hazard_anchors.csv"
@@ -1414,6 +1452,12 @@ def _design_level_targets(config: StudyConfig, im_values: list[float]) -> list[d
     anchors = pd.read_csv(anchors_path)
     required = {"level", "sa_g", "annual_frequency"}
     if not required.issubset(anchors.columns):
+        return []
+    if system is not None and "system" in anchors.columns:
+        anchors = anchors[anchors["system"].astype(str) == str(system)].copy()
+    elif "system" in anchors.columns and config.systems:
+        anchors = anchors[anchors["system"].astype(str) == str(config.systems[0])].copy()
+    if anchors.empty:
         return []
 
     im_array = np.asarray(im_values, dtype=float)
@@ -1441,10 +1485,11 @@ def _representative_design_level_targets(
     config: StudyConfig,
     im_values: list[float],
     high_level_count: int = 3,
+    system: str | None = None,
 ) -> list[dict[str, float | str]]:
     """选择设计烈度和若干更高烈度，避免曲线过于拥挤。"""
 
-    targets = _design_level_targets(config, im_values)
+    targets = _design_level_targets(config, im_values, system=system)
     im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
     if im_array.size == 0:
         return targets
@@ -1557,12 +1602,11 @@ def _plot_repair_cdf_by_system(
     required = {"system", "IM_g", "repair_cost_total_usd", "repair_time_days"}
     if base.empty or not required.issubset(base.columns):
         return
-    targets = _representative_design_level_targets(config, im_values)
-    if not targets:
-        return
-
     order = {"mrf": 23, "angle_mrf": 24, "model_SC_angle_mrf": 25}
     for system in systems:
+        targets = _representative_design_level_targets(config, im_values, system=system)
+        if not targets:
+            continue
         system_loss = base[base["system"].astype(str) == system].copy()
         if system_loss.empty:
             continue
@@ -1634,16 +1678,15 @@ def _plot_recovery_fraction_by_system(
     required = {"system", "IM_g", "recovery_time_days"}
     if base.empty or not required.issubset(base.columns):
         return
-    targets = _representative_design_level_targets(config, im_values)
-    if not targets:
-        return
-
     horizon_days = int(max(365.0, float(config.building.replacement_time_days)))
     days = np.linspace(0.0, float(horizon_days), 241)
-    colors = _representative_target_colors(len(targets))
     line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
     order = {"mrf": 26, "angle_mrf": 27, "model_SC_angle_mrf": 28}
     for system in systems:
+        targets = _representative_design_level_targets(config, im_values, system=system)
+        if not targets:
+            continue
+        colors = _representative_target_colors(len(targets))
         system_loss = base[base["system"].astype(str) == system].copy()
         if system_loss.empty:
             continue
@@ -1677,10 +1720,14 @@ def _plot_recovery_fraction_by_system(
         _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
 
 
-def _story_loss_targets(config: StudyConfig, im_values: list[float]) -> list[dict[str, float | str]]:
+def _story_loss_targets(
+    config: StudyConfig,
+    im_values: list[float],
+    system: str | None = None,
+) -> list[dict[str, float | str]]:
     """为层损失分解图选择 5 个代表性烈度。"""
 
-    design_targets = _design_level_targets(config, im_values)
+    design_targets = _design_level_targets(config, im_values, system=system)
     im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
     selected_ims = {round(float(target["selected_im_g"]), 8) for target in design_targets}
     high_candidates = im_array[im_array > (max(selected_ims) if selected_ims else 0.0) + 1.0e-8]
@@ -1771,12 +1818,11 @@ def _plot_story_loss_breakdown_by_system(
 ) -> None:
     """分别绘制两个结构体系的逐层维修费用分解图。"""
 
-    targets = _story_loss_targets(config, im_values)
-    if not targets:
-        return
-
     order = {"mrf": 29, "angle_mrf": 30, "model_SC_angle_mrf": 31}
     for system in systems:
+        targets = _story_loss_targets(config, im_values, system=system)
+        if not targets:
+            continue
         records = []
         for target_index, target in enumerate(targets):
             selected_im = float(target["selected_im_g"])
@@ -1913,19 +1959,26 @@ def _plot_component_loss_contributions(
 ) -> None:
     """绘制 SLE、DBE、MCE 下的构件维修费用贡献图。"""
 
-    targets = _design_level_targets(config, im_values)
-    if not targets:
-        return
-
     order = {"SLE": 20, "DBE": 21, "MCE": 22}
-    for index, target in enumerate(targets, start=17):
-        level = str(target["level"])
-        selected_im = float(target["selected_im_g"])
-        return_period = int(target["return_period_year"])
+    for index, level in enumerate(config.levels, start=17):
+        system_targets = {
+            system: target
+            for system in systems
+            for target in _design_level_targets(config, im_values, system=system)
+            if str(target["level"]) == str(level)
+        }
+        if not system_targets:
+            continue
+        return_period = int(next(iter(system_targets.values()))["return_period_year"])
         fig, axes = plt.subplots(1, len(systems), figsize=COMPONENT_FIGURE_SIZE_IN, sharey=True)
         if len(systems) == 1:
             axes = np.asarray([axes])
         for ax, system in zip(axes, systems):
+            target = system_targets.get(system)
+            if target is None:
+                _plot_component_contribution_axis(ax, pd.DataFrame(), system)
+                continue
+            selected_im = float(target["selected_im_g"])
             contribution = component_repair_cost_contributions(
                 config,
                 system,
@@ -1935,12 +1988,13 @@ def _plot_component_loss_contributions(
                 irreparable_residual_drift_ratio=irreparable_ratio,
             )
             _plot_component_contribution_axis(ax, contribution, system)
+            ax.set_title(
+                f"{_system_label(system)}\n"
+                rf"$S_a$={float(target['target_sa_g']):.3f} g; IM={selected_im:.3f} g"
+            )
             ax.set_xlabel("Component")
         axes[0].set_ylabel("Mean repair cost (kUSD)")
-        title = (
-            f"{level} ({return_period}-year, target "
-            rf"$S_a$ = {float(target['target_sa_g']):.3f} g, analyzed IM = {selected_im:.3f} g)"
-        )
+        title = f"{level} ({return_period}-year)"
         if irreparable_ratio is not None:
             title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
         fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT)
@@ -2005,7 +2059,7 @@ def _plot_mean_repair_time(
     ax.set_ylabel("Mean sequential repair time (days)")
     if irreparable_ratio is not None:
         ax.set_title(_irreparable_ratio_label(irreparable_ratio))
-    _add_return_period_lines(ax, im_values)
+    _add_return_period_lines(ax, im_values, config)
     fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
     _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
     note_handles = []
@@ -2070,7 +2124,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             ax.set_xlabel(r"$S_a(T_1)$ (g)")
             ax.set_ylabel("Mean repair cost (kUSD)")
             ax.set_title(_irreparable_ratio_label(ratio))
-            _add_return_period_lines(ax, im_values)
+            _add_return_period_lines(ax, im_values, config)
             fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
             _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
             note_handles = []

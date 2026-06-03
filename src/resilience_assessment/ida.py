@@ -29,6 +29,7 @@ from .utils import installed_package_version, project_root
 G_FACTOR = 9800.0
 LEGACY_BASE_IDA_SCHEMA = "standard_edp_ida2d_bidir_v1"
 LEGACY_ANGLE_IDA_SCHEMA = "angle_rotation_pra8_ida2d_bidir_v1"
+IDA_PERIOD_POLICY = "MDOFModelAutoT1"
 SC_IDA_RETRY_DELTA_T_VALUES = (0.005, 0.0025)
 
 
@@ -138,6 +139,12 @@ def _row_matches_mdofmodel_version(row: pd.Series) -> bool:
     if "mdofmodel_version" not in row.index or pd.isna(row.get("mdofmodel_version")):
         return False
     return str(row.get("mdofmodel_version")).strip() == expected
+
+
+def _row_matches_ida_period_policy(row: pd.Series) -> bool:
+    """检查 IDA 行是否采用 MDOFModel 自动一阶周期缩放策略。"""
+
+    return str(row.get("ida_period_policy", "")).strip() == IDA_PERIOD_POLICY
 
 
 def _angle_rotation_positions(config: StudyConfig) -> tuple[tuple[str, int, int], ...]:
@@ -818,6 +825,8 @@ def _normalize_mdof_ida(
 
     frame["system"] = system
     frame["ida_analysis_delta_t"] = _ida_analysis_delta_t_signature(config.ida_analysis_delta_t)
+    frame["ida_period_policy"] = IDA_PERIOD_POLICY
+    frame["period_ref_s"] = float(period_ref_s)
     frame["IM_g"] = frame["IM"].astype(float)
     frame["success"] = frame["Iffinish"].astype(bool)
     if _is_bidir_ida_frame(frame):
@@ -904,7 +913,8 @@ def _ida_raw_checkpoint_path(
         "mdofmodel_version": installed_package_version("MDOFModel"),
         "schema": schema,
         "system": system,
-        "period_ref_s": round(float(period_ref_s), 6),
+        "period_policy": IDA_PERIOD_POLICY,
+        "model_t1_s": round(float(period_ref_s), 6),
         "analysis_delta_t": _ida_analysis_delta_t_signature(config.ida_analysis_delta_t),
         "im_values_g": [round(float(value), 8) for value in im_values_g],
         "record_names": list(record_names),
@@ -974,6 +984,8 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     if not _row_matches_ida_analysis_delta_t(row, config):
         return False
     if not _row_matches_mdofmodel_version(row):
+        return False
+    if not _row_matches_ida_period_policy(row):
         return False
     edp_types = _rotation_edp_types_for_system(config, system)
     if not edp_types:
@@ -1053,7 +1065,6 @@ def ida_results_are_complete(config: StudyConfig, ida_path: Path) -> bool:
 
 def run_ida(
     config: StudyConfig,
-    period_ref_s: float,
     im_values_g: list[float],
     max_records: int | None = None,
     checkpoint_path: Path | None = None,
@@ -1061,20 +1072,22 @@ def run_ida(
 ) -> pd.DataFrame:
     """运行两个结构体系的 IDA 分析。
 
-    本函数参考 MDOFModel 0.8.0 的 ``IDA_2D`` 统一接口，用 ``GeneralModelWrapper`` 操纵既有
+    本函数参考 MDOFModel 0.8.1 的 ``IDA_2D`` 统一接口，用 ``GeneralModelWrapper`` 操纵既有
     OpenSeesPy 平面模型。每个 FEMA P-695 记录对会分别施加 X、Y 两个分量，IM 取两
-    个分量在参考周期处谱加速度的几何平均值。断点续算由 MDOFModel 的
+    个分量在模型自动一阶周期处谱加速度的几何平均值。断点续算由 MDOFModel 的
     ``Analyze(output_csv=..., restart=...)`` 直接负责，项目侧只做结果标准化。
     """
 
     frames: list[pd.DataFrame] = []
     for system in config.systems:
+        wrapper = create_general_model_wrapper(config, system)
+        effective_period_s = float(wrapper.T1)
         if _use_fema_p695_default_records(config):
             prepared = None
             record_pairs = _default_fema_p695_record_pairs(max_records)
             record_names = [_record_pair_name(pair) for pair in record_pairs]
         else:
-            prepared = prepare_mdof_records(config, system, period_ref_s, max_records)
+            prepared = prepare_mdof_records(config, system, effective_period_s, max_records)
             if not prepared:
                 continue
             record_pairs = [(str(item.mdof_base_path), str(item.mdof_base_path)) for item in prepared]
@@ -1083,20 +1096,20 @@ def run_ida(
         if not record_pairs:
             continue
 
-        raw_checkpoint = _select_ida_raw_checkpoint(config, system, period_ref_s, im_values_g, record_names)
+        raw_checkpoint = _select_ida_raw_checkpoint(config, system, effective_period_s, im_values_g, record_names)
         raw_checkpoint.parent.mkdir(parents=True, exist_ok=True)
         print(
             "[IDA_2D] "
-            f"{system}: DeltaT = {_ida_analysis_delta_t_signature(config.ida_analysis_delta_t)} s, "
+            f"{system}: T1 = {effective_period_s:.3f} s, "
+            f"period policy = {IDA_PERIOD_POLICY}, "
+            f"DeltaT = {_ida_analysis_delta_t_signature(config.ida_analysis_delta_t)} s, "
             f"records = {len(record_pairs)}, IM points = {len(im_values_g)}, "
             f"checkpoint = {raw_checkpoint.name}",
             flush=True,
         )
-        wrapper = create_general_model_wrapper(config, system)
         analyzer = mdof_ida_2d.IDAAnalysis(wrapper)
         raw = analyzer.Analyze(
             IM_list=[float(value) for value in im_values_g],
-            period=float(period_ref_s),
             records=record_pairs,
             DeltaT=config.ida_analysis_delta_t,
             NumPool=min(max(1, config.ida_num_pool), len(record_pairs)),
@@ -1104,7 +1117,7 @@ def run_ida(
             output_csv=raw_checkpoint,
             restart=restart,
         )
-        raw = _retry_failed_sc_ida_rows(raw, config, system, period_ref_s)
+        raw = _retry_failed_sc_ida_rows(raw, config, system, effective_period_s)
         raw.to_csv(raw_checkpoint, index=False, encoding="utf-8-sig")
         frames.append(
             _normalize_mdof_ida(
@@ -1112,7 +1125,7 @@ def run_ida(
                 config,
                 system,
                 prepared,
-                period_ref_s,
+                effective_period_s,
             )
         )
 

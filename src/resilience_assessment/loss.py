@@ -240,7 +240,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_{config.model_variant}_cost_time_irrep_v6"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_{config.model_variant}_cost_time_irrep_v7"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -278,6 +278,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
     payload = {
         "model_variant": config.model_variant,
         "mdofmodel_version": installed_package_version("MDOFModel"),
+        "ida_period_policy": "MDOFModelAutoT1",
         "ida_analysis_delta_t": config.ida_analysis_delta_t,
         "building": {
             "occupancy": config.building.occupancy,

@@ -1,4 +1,18 @@
-"""危险性曲线拟合与输出模块。"""
+"""按中国规范谱生成体系相关危险性曲线。
+
+使用流程：
+1. 从 ``results/model_periods.csv`` 读取每个结构体系的一阶周期。
+2. 根据配置中的设防烈度、设计地震分组、场地类别和阻尼比计算三水准规范谱 Sa。
+3. 对每个体系分别用三水准 Sa-年超越频率锚点拟合 log-log 危险性曲线。
+
+输入：
+- ``StudyConfig`` 中的 ``hazard_code`` 和 ``hazard_return_periods_year``。
+- 模型校核阶段输出的 ``results/model_periods.csv``。
+
+输出：
+- ``results/hazard_anchors.csv``：各体系三水准规范谱锚点。
+- ``results/hazard_curve.csv``：各体系拟合后的危险性曲线。
+"""
 
 from __future__ import annotations
 
@@ -8,68 +22,122 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .Alpha_CNcode import Alpha_CNcode, Tg_CNcode, alphaMax_CNcode
 from .config import StudyConfig
-from .records import pseudo_spectral_acceleration_g, read_motion_csv, select_seed_records
 from .utils import project_root
 
 
 @dataclass(frozen=True)
 class HazardCurve:
-    """危险性拟合结果。
+    """危险性曲线拟合结果。
 
-    anchors 为 SLE/DBE/MCE 锚点，curve 为对数空间拟合后的连续曲线。
+    ``anchors`` 为各体系 SLE/DBE/MCE 规范谱锚点；``curve`` 为对数空间拟合后的
+    连续曲线。``fit_params`` 记录每个体系的拟合截距和斜率，便于结果追溯。
     """
 
     anchors: pd.DataFrame
     curve: pd.DataFrame
-    intercept: float
-    slope: float
+    fit_params: pd.DataFrame
+
+
+def _system_periods(config: StudyConfig) -> pd.DataFrame:
+    """读取当前配置体系的一阶周期，作为规范谱 Sa 的周期输入。"""
+
+    periods_path = project_root() / "results" / "model_periods.csv"
+    if not periods_path.exists():
+        raise FileNotFoundError("缺少 results/model_periods.csv，无法进行规范谱危险性分析。")
+    periods = pd.read_csv(periods_path)
+    required = {"system", "T1_s"}
+    if periods.empty or not required.issubset(periods.columns):
+        raise ValueError("model_periods.csv 必须包含 system 和 T1_s 列。")
+    periods = periods[periods["system"].astype(str).isin(config.systems)].copy()
+    if periods.empty:
+        raise ValueError("model_periods.csv 中没有当前配置体系对应的周期结果。")
+    return periods.loc[:, ["system", "T1_s"]]
+
+
+def _fit_system_curve(anchors: pd.DataFrame) -> tuple[pd.DataFrame, float, float]:
+    """对单个体系的三水准锚点进行 log-log 危险性曲线拟合。"""
+
+    x = np.log(anchors["sa_g"].to_numpy(dtype=float))
+    y = np.log(anchors["annual_frequency"].to_numpy(dtype=float))
+    slope, intercept = np.polyfit(x, y, deg=1)
+    sa_min = max(0.005, float(anchors["sa_g"].min()) * 0.5)
+    sa_max = max(sa_min * 1.1, float(anchors["sa_g"].max()) * 2.0)
+    grid = np.geomspace(sa_min, sa_max, 120)
+    curve = pd.DataFrame(
+        {
+            "sa_g": grid,
+            "annual_frequency": np.exp(intercept + slope * np.log(grid)),
+        }
+    )
+    return curve, float(intercept), float(slope)
 
 
 def build_hazard_curve(config: StudyConfig, period_ref_s: float | None = None) -> HazardCurve:
-    """根据三水准地震动的中位谱加速度拟合幂律危险性曲线。"""
+    """按 8 度设防等规范谱参数生成各体系自周期危险性曲线。
 
-    if period_ref_s is None:
-        periods_path = project_root() / "results" / "model_periods.csv"
-        if periods_path.exists():
-            periods = pd.read_csv(periods_path)
-            systems = set(periods["system"].astype(str))
-            configured_systems = [system for system in config.systems if system in systems]
-            for candidate in ("model_SC_angle_mrf", "angle_mrf"):
-                if candidate in configured_systems:
-                    period_ref_s = float(periods.loc[periods["system"] == candidate, "T1_s"].iloc[0])
-                    break
-            else:
-                if configured_systems:
-                    system = configured_systems[0]
-                    period_ref_s = float(periods.loc[periods["system"] == system, "T1_s"].iloc[0])
-                else:
-                    period_ref_s = float(periods.iloc[0]["T1_s"]) if not periods.empty else 1.2332
-        else:
-            period_ref_s = 1.2332
+    参数 ``period_ref_s`` 仅为兼容旧调用保留；新流程始终读取每个体系自己的
+    ``T1_s``，不再使用统一参考周期。
+    """
 
-    anchor_rows = []
-    for level in config.levels:
-        sa_values = []
-        for system in config.systems:
-            for gm in select_seed_records(config, system, level=level):
-                dt, acc = read_motion_csv(gm.path)
-                sa_values.append(pseudo_spectral_acceleration_g(acc, dt, period_ref_s))
-        median_sa = float(np.median(sa_values))
-        annual_frequency = 1.0 / config.hazard_return_periods_year[level]
-        anchor_rows.append({"level": level, "sa_g": median_sa, "annual_frequency": annual_frequency})
+    del period_ref_s
+    code = config.hazard_code
+    tg_s = Tg_CNcode(code.eq_group, code.site_class)
+    if tg_s is None:
+        raise ValueError(f"无法识别的场地参数：eq_group={code.eq_group}, site_class={code.site_class}")
+
+    anchor_rows: list[dict[str, float | str]] = []
+    for period_row in _system_periods(config).itertuples(index=False):
+        system = str(period_row.system)
+        period_s = float(period_row.T1_s)
+        for level in config.levels:
+            eq_level = code.level_map.get(level)
+            if eq_level is None:
+                raise ValueError(f"hazard_code.level_map 缺少 {level} 对应的规范水准。")
+            alpha_max = alphaMax_CNcode(eq_level, code.seismic_design_level)
+            if alpha_max is None:
+                raise ValueError(
+                    f"无法识别的设防烈度或地震水准：level={eq_level}, "
+                    f"seismic_design_level={code.seismic_design_level}"
+                )
+            sa_g = float(Alpha_CNcode(period_s, tg_s, alpha_max, code.damping_ratio))
+            anchor_rows.append(
+                {
+                    "system": system,
+                    "level": level,
+                    "code_level": eq_level,
+                    "period_s": period_s,
+                    "sa_g": sa_g,
+                    "annual_frequency": 1.0 / float(config.hazard_return_periods_year[level]),
+                    "return_period_year": float(config.hazard_return_periods_year[level]),
+                    "seismic_design_level": code.seismic_design_level,
+                    "eq_group": code.eq_group,
+                    "site_class": code.site_class,
+                    "tg_s": float(tg_s),
+                    "alpha_max": float(alpha_max),
+                    "damping_ratio": float(code.damping_ratio),
+                }
+            )
+
     anchors = pd.DataFrame(anchor_rows)
-    x = np.log(anchors["sa_g"].to_numpy())
-    y = np.log(anchors["annual_frequency"].to_numpy())
-    slope, intercept = np.polyfit(x, y, deg=1)
-    grid = np.geomspace(max(0.02, anchors["sa_g"].min() * 0.5), anchors["sa_g"].max() * 2.0, 100)
-    curve = pd.DataFrame({"sa_g": grid, "annual_frequency": np.exp(intercept + slope * np.log(grid))})
-    return HazardCurve(anchors=anchors, curve=curve, intercept=float(intercept), slope=float(slope))
+    curve_frames: list[pd.DataFrame] = []
+    fit_rows: list[dict[str, float | str]] = []
+    for system, group in anchors.groupby("system", sort=False):
+        curve, intercept, slope = _fit_system_curve(group.sort_values("sa_g"))
+        curve.insert(0, "system", system)
+        curve_frames.append(curve)
+        fit_rows.append({"system": system, "intercept": intercept, "slope": slope})
+
+    curve = pd.concat(curve_frames, ignore_index=True) if curve_frames else pd.DataFrame()
+    fit_params = pd.DataFrame(fit_rows)
+    return HazardCurve(anchors=anchors, curve=curve, fit_params=fit_params)
 
 
 def write_hazard_outputs(hazard: HazardCurve, output_dir: Path) -> None:
-    """将危险性锚点和拟合曲线写入结果目录。"""
+    """将规范谱危险性锚点、曲线和拟合参数写入结果目录。"""
 
     output_dir.mkdir(parents=True, exist_ok=True)
     hazard.anchors.to_csv(output_dir / "hazard_anchors.csv", index=False)
     hazard.curve.to_csv(output_dir / "hazard_curve.csv", index=False)
+    hazard.fit_params.to_csv(output_dir / "hazard_fit_params.csv", index=False)

@@ -42,16 +42,22 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
         repair_time_days=("repair_time_days", "mean"),
         recovery_time_days=("recovery_time_days", "mean"),
     )
-    hazard = hazard_curve.sort_values("sa_g").reset_index(drop=True)
-    sa = hazard["sa_g"].to_numpy(dtype=float)
-    annual = hazard["annual_frequency"].to_numpy(dtype=float)
-    d_lambda = np.maximum(0.0, -np.diff(annual, append=0.0))
-
     summary_rows = []
     cost_exc_rows = []
     time_exc_rows = []
     for keys, group in base.groupby(scenario_columns):
         key_values = dict(zip(scenario_columns, keys if isinstance(keys, tuple) else (keys,)))
+        system = str(key_values.get("system", ""))
+        if "system" in hazard_curve.columns:
+            hazard = hazard_curve[hazard_curve["system"].astype(str) == system].copy()
+        else:
+            hazard = hazard_curve.copy()
+        hazard = hazard.sort_values("sa_g").reset_index(drop=True)
+        if hazard.empty:
+            continue
+        sa = hazard["sa_g"].to_numpy(dtype=float)
+        annual = hazard["annual_frequency"].to_numpy(dtype=float)
+        d_lambda = np.maximum(0.0, -np.diff(annual, append=0.0))
         cost = _interpolate_metric(group, sa, "repair_cost_total_usd")
         time = _interpolate_metric(group, sa, "repair_time_days")
         recovery = _interpolate_metric(group, sa, "recovery_time_days")

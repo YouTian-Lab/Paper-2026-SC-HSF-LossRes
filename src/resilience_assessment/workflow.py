@@ -141,14 +141,18 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
         _stage("IDA：强制重算，删除旧结果")
         ida_path.unlink()
 
-    period_ref = _angle_frame_period(config, periods_path)
+    periods = pd.read_csv(periods_path)
+    period_text = ", ".join(
+        f"{row.system} T1={float(row.T1_s):.3f}s"
+        for row in periods[periods["system"].astype(str).isin(config.systems)].itertuples(index=False)
+    )
     _stage(
-        f"IDA_2D：开始计算双向记录对，参考周期 T1 = {period_ref:.3f} s，"
+        "IDA_2D：开始计算双向记录对，"
+        f"MDOFModel 自动按模型 T1 缩放（{period_text}），"
         f"分析步长 DeltaT = {config.ida_analysis_delta_t}"
     )
     ida = run_ida(
         config=config,
-        period_ref_s=period_ref,
         im_values_g=config.ida_im_values_g,
         max_records=config.ida_max_records,
         checkpoint_path=ida_path,
@@ -184,9 +188,13 @@ def run_hazard_stage(config: StudyConfig) -> pd.DataFrame:
     if not periods_path.exists():
         _stage("危险性分析前未找到周期结果，先运行模型校核")
         check_models(config)
-    period_ref = _angle_frame_period(config, periods_path)
-    _stage(f"危险性分析：拟合曲线，参考周期 T1 = {period_ref:.3f} s")
-    hazard = build_hazard_curve(config, period_ref_s=period_ref)
+    _stage(
+        "危险性分析：按中国规范谱计算各体系自周期 Sa 锚点，"
+        f"设防烈度 {config.hazard_code.seismic_design_level} 度，"
+        f"第 {config.hazard_code.eq_group} 组，"
+        f"{config.hazard_code.site_class} 类场地"
+    )
+    hazard = build_hazard_curve(config)
     write_hazard_outputs(hazard, root / "results")
     _stage("危险性分析：完成")
     return hazard.curve
