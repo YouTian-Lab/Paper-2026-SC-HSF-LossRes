@@ -65,7 +65,7 @@ def sc_angle_ida_schema(config: StudyConfig) -> str:
 def mrf_imk_ida_schema(config: StudyConfig) -> str:
     """返回普通 MRF 的 IMK 梁端转角 EDP schema。"""
 
-    return f"mrf_imk_rotation_pra8_ida2d_bidir_{effective_model_variant(config, 'mrf')}_v1"
+    return f"mrf_imk_rotation_pra8_ida2d_bidir_{effective_model_variant(config, 'mrf')}_v2"
 
 
 def _ida_schema_for_system(config: StudyConfig, system: str) -> str:
@@ -283,6 +283,22 @@ class AngleRotationPostProcess:
     edp_types: tuple[str, ...]
     edp_attrs: dict[str, str]
 
+    def _rotation_column_index(self, values: np.ndarray, element_index: int) -> int | None:
+        """返回指定零长度单元在 recorder 输出中对应的转角列。
+
+        角钢节点铰只在转动自由度建一个材料，``deformation`` 通常是一单元一列。
+        普通 MRF 的 IMK 铰为了避免额外约束，同时在 1、2、3 自由度建材料，
+        因而 OpenSees 会按每个单元输出 3 列 deformation；此时第 3 列才是转角。
+        """
+
+        element_count = len(self.element_tags)
+        column_count = int(values.shape[1])
+        if column_count >= element_count * 3:
+            column_index = element_index * 3 + 2
+        else:
+            column_index = element_index
+        return column_index if column_index < column_count else None
+
     def __call__(self, model: GeneralModelWrapper, tmp_dir: Path) -> None:
         """读取转角 recorder，并汇总为每个梁端位置的逐层峰值转角。"""
 
@@ -310,11 +326,15 @@ class AngleRotationPostProcess:
             story_peak_rotations: list[float] = []
             attr_name = self.edp_attrs[edp]
             for tag in tags:
-                index = tag_index.get(tag)
-                if index is None or index >= values.shape[1]:
+                element_index = tag_index.get(tag)
+                if element_index is None:
                     story_peak_rotations.append(0.0)
                     continue
-                tag_values = np.abs(values[:, index])
+                column_index = self._rotation_column_index(values, element_index)
+                if column_index is None:
+                    story_peak_rotations.append(0.0)
+                    continue
+                tag_values = np.abs(values[:, column_index])
                 story_peak_rotations.append(float(np.nanmax(tag_values)) if tag_values.size else 0.0)
             setattr(model, attr_name, story_peak_rotations)
 

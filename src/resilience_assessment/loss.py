@@ -233,7 +233,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_{config.model_variant}_cost_time_irrep_v4"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_{config.model_variant}_cost_time_irrep_v5"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -566,9 +566,6 @@ def pelicun_case_output_dir(
     irreparable_residual_drift_ratio: float | None = None,
 ) -> Path:
     """返回当前命名规则下的 pelicun 单个损失工况输出目录。"""
-
-    if uses_mrf_imk_rotation_components(config, system) and config.model_variant != "imk":
-        raise ValueError("loss.use_mrf_imk_rotation_components 只能在 model_variant='imk' 的普通 MRF 中使用。")
 
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
     if irreparable_residual_drift_ratio is not None:
