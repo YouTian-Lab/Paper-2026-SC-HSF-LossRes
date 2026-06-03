@@ -6,13 +6,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
+import warnings
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib import font_manager
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.text import Text
+from matplotlib.ticker import FuncFormatter, NullFormatter
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
@@ -177,6 +182,84 @@ LEGACY_FIGURE_NAMES = {
     "29_story_repair_cost_breakdown_mrf.pdf",
     "31_story_repair_cost_breakdown_model_SC_angle_mrf.pdf",
 }
+ZH_FONT_FAMILIES = ["SimSun", "STSong", "Microsoft YaHei", "Times New Roman", "DejaVu Serif"]
+ZH_REQUIRED_FONTS = ("Times New Roman", "SimSun")
+_ZH_FONT_WARNING_EMITTED = False
+ZH_EXACT_TEXT = {
+    "Conventional MRF": "普通钢框架",
+    "Replaceable-angle MRF": "可更换角钢框架",
+    "SC angle": "自复位角钢框架",
+    "MRF": "普通钢框架",
+    "Angle MRF": "可更换角钢框架",
+    "IMK beam hinge": "IMK梁端铰",
+    "Replaceable-angle hinge": "可更换角钢节点",
+    "SC complete node": "完整自复位节点",
+    "Roof response": "屋顶响应",
+    "First-story response": "首层响应",
+    "Roof displacement (mm)": "屋顶位移 (mm)",
+    "Base shear (kN)": "基底剪力 (kN)",
+    "First-story drift ratio (%)": "首层层间位移角 (%)",
+    "First-story shear (kN)": "首层剪力 (kN)",
+    "Rotation (rad)": "转角 (rad)",
+    "Moment (kN-m)": "弯矩 (kN-m)",
+    "Peak rotation (rad)": "峰值转角 (rad)",
+    "Peak interstory drift ratio (%)": "峰值层间位移角 (%)",
+    "Residual drift ratio (%)": "残余层间位移角 (%)",
+    "Roof displacement (m)": "屋顶位移 (m)",
+    "Story": "楼层",
+    "Component": "构件",
+    "Probability": "概率",
+    "Cumulative probability": "累计概率",
+    "Annual frequency of exceedance": "年超越频率",
+    "Mean repair cost (kUSD)": "平均修复费用 (kUSD)",
+    "Mean sequential repair time (days)": "平均顺序修复时间 (days)",
+    "Mean annual loss (kUSD)": "平均年损失 (kUSD)",
+    "Repair cost threshold (kUSD)": "修复费用阈值 (kUSD)",
+    "Repair time threshold (days)": "修复时间阈值 (days)",
+    "Post-earthquake time (days)": "震后时间 (days)",
+    "Recovery fraction": "恢复比例",
+    "Resilience index": "韧性指数",
+    "Structural repair": "结构修复",
+    "Nonstructural repair": "非结构修复",
+    "Collapse replacement": "倒塌重建",
+    "Irreparable replacement": "不可修复重建",
+    "Structural components": "结构构件",
+    "Nonstructural components": "非结构构件",
+    "Collapse probability": "倒塌概率",
+    "Irreparable probability": "不可修复概率",
+    "No IDA data": "无IDA数据",
+    "No loss data": "无损失数据",
+    "No repair cost data": "无修复费用数据",
+    "No component data": "无构件数据",
+    "$S_a(T_1)$ (g)": "谱加速度 $S_a(T_1)$ (g)",
+}
+ZH_REPLACEMENTS = (
+    ("Conventional MRF", "普通钢框架"),
+    ("Replaceable-angle MRF", "可更换角钢框架"),
+    ("SC angle", "自复位角钢框架"),
+    ("Angle MRF", "可更换角钢框架"),
+    ("Structural repair", "结构修复"),
+    ("Nonstructural repair", "非结构修复"),
+    ("Collapse replacement", "倒塌重建"),
+    ("Irreparable replacement", "不可修复重建"),
+    ("Structural components", "结构构件"),
+    ("Nonstructural components", "非结构构件"),
+    ("Collapse probability", "倒塌概率"),
+    ("Irreparable probability", "不可修复概率"),
+    ("story rotation demand", "楼层转角需求"),
+    ("PRA rotation demand", "节点位置转角需求"),
+    ("Mean component repair cost", "平均构件修复费用"),
+    ("Mean repair cost", "平均修复费用"),
+    ("Mean sequential repair time", "平均顺序修复时间"),
+    ("Repair cost", "修复费用"),
+    ("Repair time", "修复时间"),
+    ("Annual loss", "年损失"),
+    ("Target", "目标"),
+    ("target", "目标"),
+    ("analyzed IM", "分析 IM"),
+    ("Bar order:", "柱顺序："),
+    ("Irreparable RIDR limit =", "不可修复残余层间位移角限值 ="),
+)
 
 
 def _mix_color(hex_color: str, target: str, fraction: float) -> str:
@@ -325,14 +408,119 @@ def _polish_figure(fig: plt.Figure) -> None:
         pass
 
 
+def _warn_missing_zh_fonts_once() -> None:
+    """检查中文 SVG 推荐字体是否存在，缺失时只发出一次清晰警告。"""
+
+    global _ZH_FONT_WARNING_EMITTED
+    if _ZH_FONT_WARNING_EMITTED:
+        return
+    missing: list[str] = []
+    for family in ZH_REQUIRED_FONTS:
+        try:
+            font_manager.findfont(family, fallback_to_default=False)
+        except ValueError:
+            missing.append(family)
+    if missing:
+        warnings.warn(
+            "中文 SVG 推荐字体未全部找到："
+            + ", ".join(missing)
+            + "；Matplotlib 将使用可用字体回退，正式出图建议在安装宋体和 Times New Roman 的 Windows 环境运行。",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    _ZH_FONT_WARNING_EMITTED = True
+
+
+def _translate_to_zh(text: str) -> str:
+    """把英文绘图文本翻译为中文，并保留公式、单位和损伤状态符号。"""
+
+    if not text:
+        return text
+    text = text.replace("\N{MINUS SIGN}", "-")
+    translated = ZH_EXACT_TEXT.get(text)
+    if translated is not None:
+        return translated
+    translated = text
+    translated = re.sub(r"\bStory\s+(\d+)\b", r"第\1层", translated)
+    translated = re.sub(r"\b(\d+)-year\b", r"\1年", translated)
+    translated = translated.replace("$S_a(T_1)$ (g)", "谱加速度 $S_a(T_1)$ (g)")
+    for english, chinese in ZH_REPLACEMENTS:
+        translated = translated.replace(english, chinese)
+    return translated
+
+
+def _apply_chinese_text(fig: plt.Figure) -> None:
+    """遍历图中所有文字对象，切换为中文文本和中文 SVG 字体族。"""
+
+    for text_obj in fig.findobj(match=Text):
+        text_obj.set_text(_translate_to_zh(text_obj.get_text()))
+        text_obj.set_fontfamily(ZH_FONT_FAMILIES)
+
+
+def _format_log_tick_plain(value: float, _position: int | None = None) -> str:
+    """把中文 SVG 的对数刻度写成普通文本，避免 mathtext 负号被错误替换。"""
+
+    if not np.isfinite(value) or value <= 0.0:
+        return ""
+    exponent = np.log10(value)
+    rounded = int(round(exponent))
+    if np.isclose(exponent, rounded, rtol=0.0, atol=1.0e-10):
+        return f"1e{rounded}"
+    return f"{value:g}"
+
+
+def _apply_chinese_axis_formatters(fig: plt.Figure) -> None:
+    """为中文 SVG 调整坐标轴格式，避免只在矢量输出中出现的字体兼容问题。"""
+
+    plain_log_formatter = FuncFormatter(_format_log_tick_plain)
+    for ax in fig.axes:
+        if ax.get_xscale() == "log":
+            ax.xaxis.set_major_formatter(plain_log_formatter)
+            ax.xaxis.set_minor_formatter(NullFormatter())
+        if ax.get_yscale() == "log":
+            ax.yaxis.set_major_formatter(plain_log_formatter)
+            ax.yaxis.set_minor_formatter(NullFormatter())
+
+
+def _chinese_svg_path(path: Path) -> Path:
+    """根据英文图路径生成同编号的中文 SVG 路径。"""
+
+    return path.with_name(f"{path.stem}_zh.svg")
+
+
+def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_inches: str | None) -> None:
+    """在英文 PDF 之外追加保存可插入 PowerPoint 的中文 SVG 矢量图。"""
+
+    _warn_missing_zh_fonts_once()
+    _apply_chinese_text(fig)
+    _apply_chinese_axis_formatters(fig)
+    zh_path = _chinese_svg_path(path)
+    zh_rc_params = {
+        "font.family": ZH_FONT_FAMILIES,
+        "font.serif": ZH_FONT_FAMILIES,
+        "font.sans-serif": ZH_FONT_FAMILIES,
+        "mathtext.fontset": "stix",
+        "svg.fonttype": "none",
+        "axes.unicode_minus": False,
+    }
+    with plt.rc_context(zh_rc_params):
+        if tight_layout:
+            try:
+                fig.tight_layout(pad=0.45)
+            except ValueError:
+                pass
+        fig.savefig(zh_path, format="svg", bbox_inches=bbox_inches or "tight", pad_inches=0.025)
+
+
 def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None) -> None:
-    """保存 PDF 图件并关闭 Matplotlib figure。"""
+    """保存英文 PDF，并追加同名中文 SVG 后关闭 Matplotlib figure。"""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     _polish_figure(fig)
     if tight_layout:
         fig.tight_layout(pad=0.45)
     fig.savefig(path, dpi=JOURNAL_DPI, bbox_inches=bbox_inches or "tight", pad_inches=0.025)
+    _save_chinese_svg(fig, path, tight_layout=tight_layout, bbox_inches=bbox_inches)
     plt.close(fig)
 
 
@@ -343,6 +531,9 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         path = out / name
         if path.exists():
             path.unlink()
+        zh_path = _chinese_svg_path(path)
+        if zh_path.exists():
+            zh_path.unlink()
     for pattern in (
         "drift_profile_*.pdf",
         "14_drift_profile_*.pdf",
@@ -358,6 +549,9 @@ def _remove_legacy_generated_figures(out: Path) -> None:
     ):
         for path in out.glob(pattern):
             path.unlink()
+            zh_path = _chinese_svg_path(path)
+            if zh_path.exists():
+                zh_path.unlink()
 
 
 def _configured_systems(config: StudyConfig, values: pd.Series | list[str] | set[str]) -> list[str]:

@@ -39,6 +39,7 @@ from .plots import (
     BASE_COLORS,
     DEFAULT_FIGURE_SIZE_IN,
     WIDE_FIGURE_SIZE_IN,
+    _chinese_svg_path,
     _darken,
     _lighten,
     _save,
@@ -149,14 +150,22 @@ def _remove_old_model_stage_figures(out: Path) -> None:
             path = out / f"{order}_{kind}_{system}.pdf"
             if path.exists():
                 path.unlink()
+            zh_path = _chinese_svg_path(path)
+            if zh_path.exists():
+                zh_path.unlink()
     for name in (
         "5_hinge_hysteresis_moment_rotation.pdf",
         "5_cyclic_pushover_curve.pdf",
         "6_cyclic_pushover_curve.pdf",
+        "7_hinge_hysteresis_moment_rotation.pdf",
+        "8_cyclic_pushover_curve.pdf",
     ):
         path = out / name
         if path.exists():
             path.unlink()
+        zh_path = _chinese_svg_path(path)
+        if zh_path.exists():
+            zh_path.unlink()
 
 
 def _hinge_rotation_protocol() -> np.ndarray:
