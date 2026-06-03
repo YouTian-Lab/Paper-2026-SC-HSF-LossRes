@@ -10,18 +10,22 @@ MDOFModel 的 ``PelicunLossAssessment.LossAssessment`` 通过 NormQtyPact 自动
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import pandas as pd
 from MDOFModel.loss.PelicunLossAssessment import PelicunLossAssessment
 from pelicun.assessment import DLCalculationAssessment
 
 from .config import StudyConfig
+from .utils import project_root
 
 
 SC_ANGLE_OUTER_EDP_TYPES = ("PRA1", "PRA2", "PRA7", "PRA8")
 MRF_IMK_NODE_COMPONENT_ID = "CUSTOM.MRF_IMK_NODE"
-MRF_IMK_ROTATION_LIMIT_STATES = (0.03, 0.04, 0.05)
+MRF_IMK_SOURCE_PID_LIMIT_STATES = (0.03, 0.04, 0.05)
+MRF_IMK_ROTATION_LIMIT_STATES = MRF_IMK_SOURCE_PID_LIMIT_STATES
 MRF_IMK_ROTATION_BETA = 0.30
+MRF_IMK_ROTATION_CALIBRATION_SCHEMA = "mrf_imk_pushover_rotation_thresholds_v1"
 MRF_IMK_ONE_SIDE_SOURCE_ID = "B.10.35.021"
 MRF_IMK_TWO_SIDE_SOURCE_ID = "B.10.35.031"
 MRF_IMK_NODE_DEMAND_GROUPS = (
@@ -128,6 +132,57 @@ def uses_mrf_imk_rotation_components(config: StudyConfig, system: str) -> bool:
     """判断指定体系是否在损失分析中使用 IMK 转角节点替代 FEMA 内置钢节点。"""
 
     return system == "mrf" and bool(config.loss.use_mrf_imk_rotation_components)
+
+
+def mrf_imk_rotation_calibration_path() -> Path:
+    """返回普通 MRF IMK 节点转角阈值标定结果文件路径。"""
+
+    return project_root() / "results" / "mrf_imk_rotation_loss_thresholds.csv"
+
+
+def mrf_imk_rotation_limit_states_by_edp(config: StudyConfig, *, require_calibrated: bool = False) -> dict[str, tuple[float, ...]]:
+    """返回普通 MRF 每个物理 IMK 节点的转角损伤阈值。
+
+    标定文件由静力推覆阶段生成。若只是模型展示或配置预览，可允许回退到 FEMA
+    PID 源阈值；真正进入损失分析时应要求标定文件存在，避免把 PID 误作转角。
+    """
+
+    default = {
+        edp_type: tuple(float(value) for value in MRF_IMK_ROTATION_LIMIT_STATES)
+        for edp_type in mrf_imk_node_edp_types(config)
+    }
+    path = mrf_imk_rotation_calibration_path()
+    if not path.exists():
+        if require_calibrated:
+            raise FileNotFoundError(
+                f"缺少普通 MRF IMK 节点转角阈值标定文件：{path}。请先运行 workflow.run_pushover_stage(cfg)。"
+            )
+        return default
+
+    frame = pd.read_csv(path)
+    if "calibration_schema" not in frame.columns or not frame["calibration_schema"].eq(MRF_IMK_ROTATION_CALIBRATION_SCHEMA).all():
+        if require_calibrated:
+            raise ValueError(f"普通 MRF IMK 节点转角阈值标定文件 schema 不是当前版本：{path}")
+        return default
+
+    thresholds: dict[str, tuple[float, ...]] = {}
+    for edp_type in mrf_imk_node_edp_types(config):
+        group = frame.loc[frame["edp_type"].astype(str) == edp_type].sort_values("ds_index")
+        values = pd.to_numeric(group["rotation_threshold_rad"], errors="coerce").dropna().to_numpy(dtype=float)
+        if values.size != len(MRF_IMK_SOURCE_PID_LIMIT_STATES):
+            if require_calibrated:
+                raise ValueError(f"普通 MRF IMK 节点 {edp_type} 的标定阈值数量不完整：{path}")
+            return default
+        thresholds[edp_type] = tuple(float(value) for value in values)
+    return thresholds
+
+
+def mrf_imk_rotation_limit_state_summary(config: StudyConfig, *, require_calibrated: bool = False) -> tuple[float, ...]:
+    """返回用于汇总绘图的普通 MRF IMK 节点转角阈值中位数。"""
+
+    by_edp = mrf_imk_rotation_limit_states_by_edp(config, require_calibrated=require_calibrated)
+    matrix = pd.DataFrame(by_edp).T.to_numpy(dtype=float)
+    return tuple(float(pd.Series(matrix[:, index]).median()) for index in range(matrix.shape[1]))
 
 
 @dataclass(frozen=True)
@@ -515,7 +570,8 @@ def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
     comments: list[str] = []
     frag_theta_0: list[tuple[float, ...]] = []
     frag_theta_1: list[tuple[float, ...]] = []
-    zero_consequence = tuple(0.0 for _ in MRF_IMK_ROTATION_LIMIT_STATES)
+    calibrated_limit_states = mrf_imk_rotation_limit_states_by_edp(config, require_calibrated=True)
+    zero_consequence = tuple(0.0 for _ in MRF_IMK_SOURCE_PID_LIMIT_STATES)
     source_by_edp = {
         edp_type: source_id
         for edp_type, _, source_id, _ in mrf_imk_node_edp_groups(config)
@@ -532,8 +588,8 @@ def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
             units.append(component.units)
             source_ids.append(source_id)
             comments.append(component.comment)
-            frag_theta_0.append(MRF_IMK_ROTATION_LIMIT_STATES)
-            frag_theta_1.append(tuple(MRF_IMK_ROTATION_BETA for _ in MRF_IMK_ROTATION_LIMIT_STATES))
+            frag_theta_0.append(calibrated_limit_states[component.edp_type])
+            frag_theta_1.append(tuple(MRF_IMK_ROTATION_BETA for _ in calibrated_limit_states[component.edp_type]))
 
     frame = PelicunLossAssessment.make_custom_cmp(
         cmp_id_list=cmp_ids,

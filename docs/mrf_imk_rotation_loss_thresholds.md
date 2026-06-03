@@ -13,27 +13,36 @@
 
 两类源构件的 fragility 均为对数正态分布，DS1--DS3 的中值分别为 0.03、0.04、0.05，对数标准差均为 0.30。维修费用和维修工期继续直接克隆 FEMA P-58 consequence repair 数据，不把带数量区间的后果函数简化为单一均值。
 
-## 转角阈值推导
+## 转角阈值标定
 
-FEMA P-58 钢梁柱节点构件使用峰值层间位移角作为损伤需求。对第 $i$ 层，小变形层间位移角为
+FEMA P-58 钢梁柱节点构件使用峰值层间位移角（PID）作为损伤需求，而本项目普通 MRF 的 IMK 损失模型使用梁端集中塑性铰转角作为需求。两者不再直接做 $\theta_{\mathrm{IMK}}\approx\gamma$ 的小转角等同，而是通过普通 MRF IMK 模型的正向单调静力推覆进行标定。
 
-$\gamma_i = \dfrac{u_i-u_{i-1}}{h_i}$
+标定过程由 `workflow.run_pushover_stage(config)` 自动执行，输出：
 
-其中 $u_i-u_{i-1}$ 为该层上下楼层水平位移差，$h_i$ 为层高。在小转角和节点区变形集中假定下，梁柱节点相对转角的一阶近似可写为
+- `results/mrf_imk_rotation_pushover_calibration.csv`：逐步记录各层 PID 与 5 个物理 IMK 节点转角。
+- `results/mrf_imk_rotation_loss_thresholds.csv`：最终写入 pelicun 自定义 fragility 的转角阈值。
 
-$\theta_{\mathrm{IMK},i} \approx \gamma_i$
+对第 $s$ 层，推覆过程中仍按
 
-因此，把原 FEMA drift-based 节点构件替换为 IMK 转角节点构件时，损伤状态中值直接取
+$\gamma_s = \dfrac{u_s-u_{s-1}}{h_s}$
 
-$\theta_{\mathrm{IMK},DS} = \gamma_{DS}$
+计算层间位移角；同时直接从 OpenSees 零长度 IMK 铰读取第 3 自由度 deformation 作为梁端转角。内部节点 `PRA2_PRA3`、`PRA4_PRA5` 和 `PRA6_PRA7` 的转角需求取相邻两侧梁端铰逐层最大绝对值。
 
-得到普通 MRF IMK 节点转角阈值：
+对 FEMA 源 PID 阈值 $\gamma_{DS}\in\{0.03,0.04,0.05\}$，程序在每层推覆曲线上查找首次达到该 PID 的步，并线性插值得到对应节点转角 $\theta_{j,s,DS}$。由于 pelicun 中同一位置化构件 ID 当前不再按楼层拆分 fragility，最终采用各楼层转角样本的中位数作为该物理节点位置的阈值：
 
-| 损伤状态 | 转角阈值（rad） | 对数标准差 |
-| --- | ---: | ---: |
-| DS1 | 0.030 | 0.30 |
-| DS2 | 0.040 | 0.30 |
-| DS3 | 0.050 | 0.30 |
+$\theta_{j,DS}=\mathrm{median}_s\left(\theta_{j,s,DS}\right)$
+
+当前默认配置下，静力推覆标定得到的转角阈值如下：
+
+| 损失 EDP | DS1 (rad) | DS2 (rad) | DS3 (rad) |
+| --- | ---: | ---: | ---: |
+| `PRA1` | 0.003658 | 0.008235 | 0.020367 |
+| `PRA2_PRA3` | 0.008503 | 0.017249 | 0.031639 |
+| `PRA4_PRA5` | 0.011088 | 0.020656 | 0.035023 |
+| `PRA6_PRA7` | 0.011331 | 0.020714 | 0.035046 |
+| `PRA8` | 0.003774 | 0.008326 | 0.020379 |
+
+对数标准差继续取 FEMA 源构件的 0.30；维修费用和维修工期继续克隆 FEMA P-58 consequence repair 数据。
 
 ## 8 个铰 EDP 与 5 个物理节点
 
@@ -61,6 +70,7 @@ IDA 记录 4 跨梁左右端共 8 个 IMK 梁端铰转角：
 ## 适用假设
 
 - 该转换只适用于 `model_variant="imk"` 的普通 `mrf`。
-- 小转角近似用于把 drift-based FEMA 节点阈值转换为 IMK 转角阈值；本次不做推覆或 IDA 数据拟合标定。
+- 转角阈值来自普通 MRF IMK 模型的正向单调静力推覆标定；若模型、截面、构件布置或推覆参数改变，应重新运行 `workflow.run_pushover_stage(config)`。
+- 同一物理节点位置在不同楼层共用一组 fragility，中位数聚合用于避免单个楼层控制所有楼层的阈值。
 - 启用 `loss.use_mrf_imk_rotation_components` 后，普通 MRF 的钢梁柱节点损失由上述自定义节点构件计算；柱脚和非结构构件处理方式不变。
 - 关闭该开关后，损失分析回到原 FEMA P-58 drift-based 钢梁柱节点；IDA 仍会记录 8 个 IMK 梁端转角 EDP。

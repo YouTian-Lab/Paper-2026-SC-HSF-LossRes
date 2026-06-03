@@ -17,7 +17,6 @@ from tqdm.auto import tqdm
 
 from .components import (
     MRF_IMK_NODE_COMPONENT_ID,
-    MRF_IMK_ROTATION_LIMIT_STATES,
     angle_rotation_edp_types,
     component_inventory,
     custom_angle_component_id,
@@ -27,6 +26,7 @@ from .components import (
     mrf_imk_node_components_for_mdof,
     mrf_imk_node_edp_groups,
     mrf_imk_node_edp_types,
+    mrf_imk_rotation_limit_states_by_edp,
     sc_angle_component_ids,
     sc_angle_components_for_mdof,
     sc_angle_rotation_edp_types,
@@ -133,10 +133,17 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
                     "Demand-Directional": source.get(("Demand", "Directional"), int(row["demand_directional"])),
                 }
                 for ds_i in range(1, max_ds + 1):
-                    for field in ("Family", "Theta_0", "Theta_1", "DamageStateWeights"):
-                        value = source.get((f"LS{ds_i}", field), np.nan)
-                        if not _is_missing(value):
-                            frag_row[f"LS{ds_i}-{field}"] = value
+                    family = source.get((f"LS{ds_i}", "Family"), "lognormal")
+                    theta_0_values = row["frag_theta_0"]
+                    theta_1_values = row["frag_theta_1"]
+                    frag_row[f"LS{ds_i}-Family"] = family
+                    if ds_i <= len(theta_0_values):
+                        frag_row[f"LS{ds_i}-Theta_0"] = float(theta_0_values[ds_i - 1])
+                    if ds_i <= len(theta_1_values):
+                        frag_row[f"LS{ds_i}-Theta_1"] = float(theta_1_values[ds_i - 1])
+                    damage_state_weights = source.get((f"LS{ds_i}", "DamageStateWeights"), np.nan)
+                    if not _is_missing(damage_state_weights):
+                        frag_row[f"LS{ds_i}-DamageStateWeights"] = damage_state_weights
             else:
                 demand_type = mdof_pelicun_module._EDP_DEMAND_TYPE.get(edp, edp)
                 demand_unit = mdof_pelicun_module._EDP_DEMAND_UNIT.get(edp, "unitless")
@@ -233,7 +240,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_{config.model_variant}_cost_time_irrep_v5"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_{config.model_variant}_cost_time_irrep_v6"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -313,9 +320,9 @@ def _loss_config_signature(config: StudyConfig) -> str:
             "cost_beta": config.custom_angle.cost_beta,
             "time_beta": config.custom_angle.time_beta,
         },
-        "mrf_imk_rotation_nodes": {
+    "mrf_imk_rotation_nodes": {
             "component_id": MRF_IMK_NODE_COMPONENT_ID,
-            "limit_states": list(MRF_IMK_ROTATION_LIMIT_STATES),
+            "limit_states_by_edp": mrf_imk_rotation_limit_states_by_edp(config, require_calibrated=config.loss.use_mrf_imk_rotation_components),
             "node_groups": [
                 {
                     "edp_type": edp_type,

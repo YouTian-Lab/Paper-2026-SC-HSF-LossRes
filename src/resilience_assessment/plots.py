@@ -18,7 +18,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
 
-from .components import MRF_IMK_ROTATION_LIMIT_STATES
+from .components import mrf_imk_rotation_limit_state_summary
 from .config import StudyConfig
 from .ida import (
     _ida_analysis_delta_t_signature,
@@ -748,7 +748,7 @@ def _rotation_limit_state_values(config: StudyConfig, system: str) -> list[float
     """按结构体系返回节点转角箱线图使用的损伤状态阈值。"""
 
     if system == "mrf" and config.model_variant == "imk":
-        return [float(value) for value in MRF_IMK_ROTATION_LIMIT_STATES]
+        return [float(value) for value in mrf_imk_rotation_limit_state_summary(config)]
     return _angle_limit_state_values(config)
 
 

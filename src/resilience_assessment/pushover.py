@@ -17,8 +17,14 @@ import openseespy.opensees as ops
 import opsvis as opsv
 import pandas as pd
 
+from .components import (
+    MRF_IMK_ROTATION_CALIBRATION_SCHEMA,
+    MRF_IMK_SOURCE_PID_LIMIT_STATES,
+    mrf_imk_node_edp_groups,
+    mrf_imk_rotation_calibration_path,
+)
 from .config import StudyConfig
-from .ida import create_general_model_wrapper
+from .ida import create_general_model_wrapper, effective_model_variant, _mrf_imk_hinge_tags_by_edp
 from .models.imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters
 from .models import model_SC_angle_mrf as sc_angle_model
 from .models.opensees_common import (
@@ -417,6 +423,261 @@ def _first_story_pushover_response(wrapper, config: StudyConfig, n_step: int) ->
     return displacement[:n_step], drift[:n_step]
 
 
+def _pushover_control_node(wrapper, config: StudyConfig) -> int:
+    """返回静力推覆控制节点标签。"""
+
+    control_floor = config.pushover.control_floor
+    if isinstance(control_floor, str) and control_floor == "roof":
+        return wrapper._floor_nodes[-1]
+    if isinstance(control_floor, int):
+        return wrapper._floor_nodes[int(control_floor) - 1]
+    return wrapper._floor_nodes[-1]
+
+
+def _current_story_drifts(wrapper, config: StudyConfig) -> list[float]:
+    """读取当前 OpenSees 状态下各层层间位移角。"""
+
+    floor_displacements = [
+        float(ops.nodeDisp(node_tag, wrapper._dof))
+        for node_tag in wrapper._floor_nodes[: config.num_stories]
+    ]
+    drifts: list[float] = []
+    previous_disp = 0.0
+    for story, floor_disp in enumerate(floor_displacements, start=1):
+        story_height = float(config.story_heights_mm[story - 1])
+        drift = (floor_disp - previous_disp) / story_height if story_height > 0.0 else 0.0
+        drifts.append(float(drift))
+        previous_disp = floor_disp
+    return drifts
+
+
+def _mrf_imk_base_hinge_rotations(config: StudyConfig) -> dict[str, list[float]]:
+    """读取当前 OpenSees 状态下 8 个 IMK 梁端铰逐层转角。"""
+
+    rotations: dict[str, list[float]] = {}
+    for edp_type, tags in _mrf_imk_hinge_tags_by_edp(config):
+        values: list[float] = []
+        for tag in tags:
+            response = ops.eleResponse(tag, "deformation")
+            if not response:
+                values.append(0.0)
+                continue
+            # IMK 零长度铰输出 [ux, uy, rotation]，角钢单自由度铰则只有一个值；取最后一项最稳。
+            values.append(abs(float(response[-1])))
+        rotations[edp_type] = values
+    return rotations
+
+
+def _mrf_imk_physical_node_rotations(config: StudyConfig) -> dict[str, list[float]]:
+    """把 8 个梁端铰转角合并为 5 个物理节点位置的逐层转角。"""
+
+    base_rotations = _mrf_imk_base_hinge_rotations(config)
+    node_rotations: dict[str, list[float]] = {}
+    for edp_type, base_edp_types, _, _ in mrf_imk_node_edp_groups(config):
+        story_values: list[float] = []
+        for story_index in range(config.num_stories):
+            candidates = [
+                float(base_rotations.get(base_edp, [0.0] * config.num_stories)[story_index])
+                for base_edp in base_edp_types
+            ]
+            story_values.append(max(candidates) if candidates else 0.0)
+        node_rotations[edp_type] = story_values
+    return node_rotations
+
+
+def _configure_monotonic_pushover_analysis() -> None:
+    """配置用于 IMK 转角阈值标定的单调静力推覆分析。"""
+
+    ops.system("BandGeneral")
+    ops.constraints("Transformation")
+    ops.numberer("RCM")
+    ops.test("NormDispIncr", 1.0e-6, 100)
+    ops.algorithm("NewtonLineSearch")
+
+
+def _analyze_pushover_step(ctrl_node: int, dof: int, delta_disp: float) -> int:
+    """执行一个推覆位移步，并在不收敛时尝试备用算法。"""
+
+    ops.integrator("DisplacementControl", ctrl_node, dof, float(delta_disp), 100)
+    ops.analysis("Static")
+    ok = ops.analyze(1)
+    if ok == 0:
+        return 0
+    for algorithm in ("ModifiedNewton", "KrylovNewton"):
+        ops.algorithm(algorithm)
+        ok = ops.analyze(1)
+        if ok == 0:
+            ops.algorithm("NewtonLineSearch")
+            return 0
+    ops.algorithm("NewtonLineSearch")
+    return int(ok)
+
+
+def _record_mrf_imk_calibration_step(config: StudyConfig, wrapper, step: int, ctrl_disp: float) -> list[dict[str, float | int | str]]:
+    """把当前推覆步的各层 PID 与 5 个 IMK 物理节点转角整理为长表。"""
+
+    total_height = float(sum(config.story_heights_mm))
+    story_drifts = _current_story_drifts(wrapper, config)
+    node_rotations = _mrf_imk_physical_node_rotations(config)
+    max_story_drift = max((abs(value) for value in story_drifts), default=0.0)
+    rows: list[dict[str, float | int | str]] = []
+    for story, story_drift in enumerate(story_drifts, start=1):
+        row: dict[str, float | int | str] = {
+            "calibration_schema": MRF_IMK_ROTATION_CALIBRATION_SCHEMA,
+            "step": int(step),
+            "story": int(story),
+            "control_displacement_mm": float(ctrl_disp),
+            "roof_drift_ratio": float(ctrl_disp / total_height) if total_height > 0.0 else 0.0,
+            "story_drift_ratio": float(story_drift),
+            "abs_story_drift_ratio": float(abs(story_drift)),
+            "max_abs_story_drift_ratio": float(max_story_drift),
+        }
+        for edp_type, values in node_rotations.items():
+            row[edp_type] = float(values[story - 1])
+        rows.append(row)
+    return rows
+
+
+def _run_mrf_imk_monotonic_pushover_calibration(config: StudyConfig) -> pd.DataFrame:
+    """运行正向单调静力推覆，记录 PID 与 IMK 节点转角对应关系。"""
+
+    wrapper = create_general_model_wrapper(config, "mrf")
+    wrapper.UniqueRecorderPrefix = "mrf_imk_calibration_"
+    ops.wipe()
+    wrapper.build_model_func()
+    wrapper._auto_apply_gravity()
+
+    ctrl_node = _pushover_control_node(wrapper, config)
+    total_height = float(sum(config.story_heights_mm))
+    target_pid = max(MRF_IMK_SOURCE_PID_LIMIT_STATES) * 1.05
+    target_roof_drift = max(float(config.pushover.target_roof_drift_ratio), target_pid * 2.0)
+    target_disp = total_height * target_roof_drift
+    step_disp = max(total_height * float(config.pushover.step_roof_drift_ratio), 1.0e-6)
+
+    ts_tag = 1301
+    pattern_tag = 1201
+    ops.timeSeries("Linear", ts_tag)
+    ops.pattern("Plain", pattern_tag, ts_tag)
+    cumulative_height = 0.0
+    for index, node_tag in enumerate(wrapper._floor_nodes[: config.num_stories]):
+        cumulative_height += float(config.story_heights_mm[index])
+        load = [0.0] * len(ops.nodeDisp(node_tag))
+        load[wrapper._dof - 1] = cumulative_height / total_height if total_height > 0.0 else 0.0
+        ops.load(node_tag, *load)
+
+    _configure_monotonic_pushover_analysis()
+    rows: list[dict[str, float | int | str]] = []
+    current_disp = 0.0
+    rows.extend(_record_mrf_imk_calibration_step(config, wrapper, 0, current_disp))
+    ok = 0
+    step = 0
+    while ok == 0 and abs(current_disp) < abs(target_disp):
+        step += 1
+        ok = _analyze_pushover_step(ctrl_node, wrapper._dof, step_disp)
+        current_disp = float(ops.nodeDisp(ctrl_node, wrapper._dof))
+        rows.extend(_record_mrf_imk_calibration_step(config, wrapper, step, current_disp))
+        frame = pd.DataFrame(rows)
+        if not frame.empty and float(frame["max_abs_story_drift_ratio"].max()) >= target_pid:
+            break
+
+    ops.remove("recorders")
+    ops.wipe()
+    result = pd.DataFrame(rows)
+    if result.empty or float(result["max_abs_story_drift_ratio"].max()) < max(MRF_IMK_SOURCE_PID_LIMIT_STATES):
+        achieved = float(result["max_abs_story_drift_ratio"].max()) if not result.empty else 0.0
+        raise RuntimeError(
+            f"普通 MRF IMK 静力推覆标定未达到 FEMA 最大 PID 阈值 {max(MRF_IMK_SOURCE_PID_LIMIT_STATES):.3f}，"
+            f"当前最大值为 {achieved:.4f}。请增大 pushover.target_roof_drift_ratio 或减小步长后重试。"
+        )
+    return result
+
+
+def _interpolate_rotation_at_pid(story_frame: pd.DataFrame, edp_type: str, pid_threshold: float) -> float | None:
+    """在单层推覆曲线上插值得到达到指定 PID 时的节点转角。"""
+
+    group = story_frame.sort_values("step")
+    drift = pd.to_numeric(group["abs_story_drift_ratio"], errors="coerce").to_numpy(dtype=float)
+    rotation = pd.to_numeric(group[edp_type], errors="coerce").abs().to_numpy(dtype=float)
+    finite = np.isfinite(drift) & np.isfinite(rotation)
+    drift = drift[finite]
+    rotation = rotation[finite]
+    if drift.size == 0:
+        return None
+    crossing = np.flatnonzero(drift >= pid_threshold)
+    if crossing.size == 0:
+        return None
+    index = int(crossing[0])
+    if index == 0:
+        return float(rotation[0])
+    x0, x1 = float(drift[index - 1]), float(drift[index])
+    y0, y1 = float(rotation[index - 1]), float(rotation[index])
+    if abs(x1 - x0) < 1.0e-12:
+        return y1
+    ratio = (pid_threshold - x0) / (x1 - x0)
+    return float(y0 + ratio * (y1 - y0))
+
+
+def _calibrate_mrf_imk_rotation_thresholds(config: StudyConfig, history: pd.DataFrame) -> pd.DataFrame:
+    """根据推覆历史把 FEMA PID 阈值转换为 IMK 节点转角阈值。"""
+
+    rows: list[dict[str, float | int | str]] = []
+    for edp_type, _, source_id, _ in mrf_imk_node_edp_groups(config):
+        raw_thresholds: list[float] = []
+        sample_counts: list[int] = []
+        for pid_threshold in MRF_IMK_SOURCE_PID_LIMIT_STATES:
+            samples: list[float] = []
+            for _, story_frame in history.groupby("story"):
+                value = _interpolate_rotation_at_pid(story_frame, edp_type, float(pid_threshold))
+                if value is not None and np.isfinite(value):
+                    samples.append(float(value))
+            if not samples:
+                raise RuntimeError(f"普通 MRF IMK 节点 {edp_type} 无法在 PID={pid_threshold:.3f} 处完成推覆标定。")
+            raw_thresholds.append(float(np.median(samples)))
+            sample_counts.append(len(samples))
+
+        calibrated = np.maximum.accumulate(np.asarray(raw_thresholds, dtype=float))
+        for ds_index, (pid_threshold, rotation_threshold, sample_count) in enumerate(
+            zip(MRF_IMK_SOURCE_PID_LIMIT_STATES, calibrated, sample_counts),
+            start=1,
+        ):
+            rows.append(
+                {
+                    "calibration_schema": MRF_IMK_ROTATION_CALIBRATION_SCHEMA,
+                    "edp_type": edp_type,
+                    "component_id": f"CUSTOM.MRF_IMK_NODE.{edp_type}",
+                    "fema_source_component_id": source_id,
+                    "ds_index": int(ds_index),
+                    "ds_label": f"DS{ds_index}",
+                    "source_pid_threshold": float(pid_threshold),
+                    "rotation_threshold_rad": float(rotation_threshold),
+                    "story_sample_count": int(sample_count),
+                    "aggregation": "median_across_stories_at_story_pid_crossing",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def run_mrf_imk_rotation_threshold_calibration(config: StudyConfig) -> pd.DataFrame:
+    """运行普通 MRF IMK 节点转角阈值静力推覆标定并写出结果文件。"""
+
+    if "mrf" not in set(config.systems) or effective_model_variant(config, "mrf") != "imk":
+        return pd.DataFrame()
+    if not bool(config.loss.use_mrf_imk_rotation_components):
+        return pd.DataFrame()
+
+    history = _run_mrf_imk_monotonic_pushover_calibration(config)
+    root = project_root()
+    history_path = root / "results" / "mrf_imk_rotation_pushover_calibration.csv"
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    history.to_csv(history_path, index=False)
+
+    thresholds = _calibrate_mrf_imk_rotation_thresholds(config, history)
+    threshold_path = mrf_imk_rotation_calibration_path()
+    threshold_path.parent.mkdir(parents=True, exist_ok=True)
+    thresholds.to_csv(threshold_path, index=False)
+    return thresholds
+
+
 def _run_system_cyclic_pushover(config: StudyConfig, system: str) -> pd.DataFrame:
     """对单个结构体系运行一圈静力推覆滞回分析并返回力-位移时程。"""
 
@@ -538,5 +799,6 @@ def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:
     result_path = root / "results" / "cyclic_pushover_results.csv"
     result_path.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(result_path, index=False)
+    run_mrf_imk_rotation_threshold_calibration(config)
     plot_cyclic_pushover_curve(result, out)
     return result
