@@ -15,7 +15,9 @@ from .config import StudyConfig, load_config
 from .hazard import build_hazard_curve, write_hazard_outputs
 from .ida import ida_results_are_complete, run_ida
 from .loss import (
+    build_loss_intensity_targets,
     filter_ida_for_loss_cases,
+    interpolate_ida_to_loss_targets,
     loss_results_are_complete,
     merge_incremental_loss_results,
     missing_loss_case_index,
@@ -218,7 +220,11 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
 
     root = project_root()
     loss_path = root / "results" / "loss_results.csv"
-    ida = _filter_current_systems(config, _load_ida_results())
+    raw_ida = _filter_current_systems(config, _load_ida_results())
+    targets = build_loss_intensity_targets(config, raw_ida)
+    ida = interpolate_ida_to_loss_targets(config, raw_ida, targets)
+    if ida.empty:
+        raise ValueError("损失评估没有可用的共同 lambda 目标点；请检查 hazard 曲线和 IDA 强度范围。")
     if not force_recompute and loss_results_are_complete(config, ida, loss_path):
         _stage("损失评估：已有结果完整，直接复用")
         return reusable_loss_results(config, ida, loss_path)
@@ -241,7 +247,7 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
         _stage("损失评估：没有缺失工况，跳过计算")
     else:
         # 只把缺失 IM 子集送入 pelicun；倒塌易损性拟合仍使用完整 IDA 表。
-        new_loss = run_loss_assessment(config, ida_to_run, collapse_edp=ida)
+        new_loss = run_loss_assessment(config, ida_to_run, collapse_edp=raw_ida)
         loss = merge_incremental_loss_results(reusable_loss, new_loss)
     loss.to_csv(loss_path, index=False)
     _stage(f"损失评估：完成并写出 {len(loss)} 行结果")

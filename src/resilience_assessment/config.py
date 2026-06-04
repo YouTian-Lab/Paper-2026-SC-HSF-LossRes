@@ -24,6 +24,16 @@ class HazardCodeConfig:
 
 
 @dataclass(frozen=True)
+class LossIntensityGridConfig:
+    """损失评估使用的共同年均超越频率网格参数。"""
+
+    source: str
+    num_points: int
+    scale: str
+    max_sa_g: float
+
+
+@dataclass(frozen=True)
 class BuildingConfig:
     """建筑基本信息，用于构件数量、替换费用和替换工期估计。"""
 
@@ -150,6 +160,7 @@ class StudyConfig:
     ida_im_values_g: list[float]
     hazard_return_periods_year: dict[str, float]
     hazard_code: HazardCodeConfig
+    loss_intensity_grid: LossIntensityGridConfig
     building: BuildingConfig
     components: ComponentConfig
     custom_angle: CustomAngleConfig
@@ -264,6 +275,13 @@ def load_config(path: Path) -> StudyConfig:
             ).items()
         },
     )
+    loss_grid_raw = raw.get("loss_intensity_grid", {})
+    loss_intensity_grid = LossIntensityGridConfig(
+        source=str(loss_grid_raw.get("source", "hazard_curve")),
+        num_points=int(loss_grid_raw.get("num_points", 20)),
+        scale=str(loss_grid_raw.get("scale", "log")),
+        max_sa_g=float(loss_grid_raw.get("max_sa_g", 1.5)),
+    )
     return StudyConfig(
         num_stories=int(raw["num_stories"]),
         story_heights_mm=[float(v) for v in raw["story_heights_mm"]],
@@ -278,6 +296,7 @@ def load_config(path: Path) -> StudyConfig:
         ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
         hazard_code=hazard_code,
+        loss_intensity_grid=loss_intensity_grid,
         building=BuildingConfig(**raw["building"]),
         components=components,
         custom_angle=custom_angle,

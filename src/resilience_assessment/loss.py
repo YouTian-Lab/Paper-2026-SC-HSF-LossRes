@@ -50,6 +50,7 @@ TIME_BREAKDOWN_COLUMNS = (
     "replacement_time_irreparable_days",
 )
 IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
+LOSS_TARGET_SOURCE = "hazard_curve_common_lambda_interpolated_edp"
 
 
 OCCUPANCY_TO_MDOF = {
@@ -240,7 +241,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_{config.model_variant}_cost_time_irrep_v7"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_cost_time_irrep_v9"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -280,6 +281,13 @@ def _loss_config_signature(config: StudyConfig) -> str:
         "mdofmodel_version": installed_package_version("MDOFModel"),
         "ida_period_policy": "MDOFModelAutoT1",
         "ida_analysis_delta_t": config.ida_analysis_delta_t,
+        "loss_intensity_grid": {
+            "source": config.loss_intensity_grid.source,
+            "num_points": config.loss_intensity_grid.num_points,
+            "scale": config.loss_intensity_grid.scale,
+            "max_sa_g": config.loss_intensity_grid.max_sa_g,
+            "target_source": LOSS_TARGET_SOURCE,
+        },
         "building": {
             "occupancy": config.building.occupancy,
             "story_area_m2": config.building.story_area_m2,
@@ -498,6 +506,293 @@ def _system_ida_csv(config: StudyConfig, ida: pd.DataFrame, system: str, output_
     return path
 
 
+def _load_hazard_curve_for_loss(config: StudyConfig) -> pd.DataFrame:
+    """读取共同 λ 网格危险性曲线，作为损失目标强度来源。"""
+
+    hazard_path = project_root() / "results" / "hazard_curve.csv"
+    if not hazard_path.exists():
+        raise FileNotFoundError("缺少 results/hazard_curve.csv，请先运行危险性分析。")
+    hazard = pd.read_csv(hazard_path)
+    required = {"system", "sa_g", "annual_frequency"}
+    if hazard.empty or not required.issubset(hazard.columns):
+        raise ValueError("hazard_curve.csv 必须包含 system、sa_g 和 annual_frequency 列。")
+    return hazard[hazard["system"].astype(str).isin(config.systems)].copy()
+
+
+def _load_hazard_fit_params(config: StudyConfig) -> pd.DataFrame:
+    """读取 hazard 曲线拟合参数（intercept, slope），用于 Sa↔λ 转换。
+
+    拟合参数文件由 hazard.py 的 write_hazard_outputs 写入，
+    包含各体系在 log-log 空间线性拟合的截距和斜率。
+
+    返回
+    ----
+    pd.DataFrame
+        包含 system、intercept、slope 列的子集（仅当前配置的体系）。
+    """
+    fit_path = project_root() / "results" / "hazard_fit_params.csv"
+    if not fit_path.exists():
+        raise FileNotFoundError(
+            "缺少 results/hazard_fit_params.csv，请先运行 hazard 阶段。"
+        )
+    fit = pd.read_csv(fit_path)
+    required = {"system", "intercept", "slope"}
+    if fit.empty or not required.issubset(fit.columns):
+        raise ValueError("hazard_fit_params.csv 必须包含 system、intercept 和 slope 列。")
+    return fit[fit["system"].astype(str).isin(config.systems)].copy()
+
+
+def _collapse_median_sa_by_system(config: StudyConfig, ida: pd.DataFrame) -> dict[str, float]:
+    """从 IDA 结果拟合各结构体系的倒塌易损性中值 Sa。
+
+    使用 MLE 拟合对数正态分布 CDF：
+        P(collapse | IM) = Phi( ln(IM / theta) / beta )
+
+    其中 theta 为中值倒塌 Sa，beta 为对数标准差。
+    采用按 IM_g 分组的 MLE，与 MDOFModel 的 CollapseAnalysis 一致。
+
+    参数
+    ----
+    config:
+        当前研究配置。
+    ida:
+        IDA 结果 DataFrame，需包含 system、IM_g、collapse 列。
+
+    返回
+    ----
+    dict[str, float]
+        {体系名: 倒塌中值 Sa (g), ...}；若某体系无倒塌数据则跳过。
+    """
+    from scipy.optimize import minimize
+    from scipy.stats import norm
+
+    results: dict[str, float] = {}
+    for system in config.systems:
+        sys_ida = ida[ida["system"].astype(str) == system]
+        if sys_ida.empty or "collapse" not in sys_ida.columns:
+            continue
+
+        # 按 IM_g 分组，统计每级总记录数和倒塌记录数
+        groups = sys_ida.groupby("IM_g")
+        im_levels = np.array(sorted(groups.groups.keys()), dtype=float)
+        if len(im_levels) < 2:
+            continue
+        n_total = np.array([len(groups.get_group(im)) for im in im_levels], dtype=float)
+        n_collapse = np.array(
+            [groups.get_group(im)["collapse"].astype(bool).sum() for im in im_levels],
+            dtype=float,
+        )
+
+        # 若没有任何倒塌记录，跳过
+        if n_collapse.sum() == 0:
+            continue
+
+        def neg_log_likelihood(params):
+            ln_theta, beta = params
+            if beta <= 0:
+                return np.inf
+            p = norm.cdf((np.log(im_levels) - ln_theta) / beta)
+            p = np.clip(p, 1e-10, 1 - 1e-10)
+            ll = n_collapse * np.log(p) + (n_total - n_collapse) * np.log(1 - p)
+            return -float(np.sum(ll))
+
+        # 初始猜测：取对数 IM 均值和对数标准差 0.4
+        x0 = [float(np.mean(np.log(im_levels))), 0.4]
+        result = minimize(
+            neg_log_likelihood, x0, method="Nelder-Mead",
+            options={"xatol": 1e-6, "fatol": 1e-6, "maxiter": 5000},
+        )
+        if not result.success:
+            pass
+        median = float(np.exp(result.x[0]))
+        results[system] = median
+        print(f"  [collapse] {system}: median Sa = {median:.4f} g (beta = {float(result.x[1]):.4f})")
+    return results
+def _array_from_cell(value: object) -> np.ndarray:
+    """把 IDA CSV 中的数组型单元格解析成浮点数组。"""
+
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return np.asarray(value, dtype=float)
+    if value is None or pd.isna(value):
+        return np.asarray([], dtype=float)
+    text = str(value).strip()
+    if not text:
+        return np.asarray([], dtype=float)
+    # 只有显式数组格式才按数组 EDP 解析；普通字符串列如 schema、版本号等不能进入数值插值。
+    if "[" not in text and "]" not in text and "," not in text:
+        return np.asarray([], dtype=float)
+    cleaned = text.replace("[", " ").replace("]", " ").replace(",", " ")
+    try:
+        return np.fromstring(cleaned, sep=" ")
+    except ValueError:
+        return np.asarray([], dtype=float)
+
+
+def _format_array_cell(values: np.ndarray) -> str:
+    """把插值后的数组 EDP 写回 MDOFModel 可读取的字符串格式。"""
+
+    array = np.asarray(values, dtype=float)
+    return "[" + " ".join(f"{value:.10g}" for value in array) + "]"
+
+
+def _interpolate_cell(lower: object, upper: object, ratio: float) -> object:
+    """对单个 EDP 单元格执行线性插值，兼容标量和数组字符串。"""
+
+    lower_array = _array_from_cell(lower)
+    upper_array = _array_from_cell(upper)
+    if lower_array.size and upper_array.size and lower_array.size == upper_array.size:
+        return _format_array_cell(lower_array + ratio * (upper_array - lower_array))
+    try:
+        lower_value = float(lower)
+        upper_value = float(upper)
+    except (TypeError, ValueError):
+        return lower if ratio <= 0.5 else upper
+    return float(lower_value + ratio * (upper_value - lower_value))
+
+
+def _interpolate_record_group(record_group: pd.DataFrame, target_im: float) -> pd.Series | None:
+    """对单条地震记录在目标 Sa 处插值一行 EDP。"""
+
+    group = record_group.sort_values("IM_g").copy()
+    if "success" in group.columns:
+        group = group[group["success"].astype(bool)]
+    if group.empty:
+        return None
+    im = group["IM_g"].astype(float).to_numpy()
+    if target_im < im.min() - 1.0e-10 or target_im > im.max() + 1.0e-10:
+        return None
+    if np.any(np.isclose(im, target_im, rtol=0.0, atol=1.0e-10)):
+        row = group.iloc[int(np.argmin(np.abs(im - target_im)))].copy()
+    else:
+        upper_index = int(np.searchsorted(im, target_im, side="right"))
+        lower_index = max(0, upper_index - 1)
+        upper_index = min(upper_index, len(group) - 1)
+        lower = group.iloc[lower_index]
+        upper = group.iloc[upper_index]
+        denom = float(upper["IM_g"]) - float(lower["IM_g"])
+        ratio = 0.0 if abs(denom) < 1.0e-12 else (float(target_im) - float(lower["IM_g"])) / denom
+        row = lower.copy()
+        for column in group.columns:
+            if column in {"system", "record", "record_x", "record_y", "EQRecord_X", "EQRecord_Y", "EQRecord"}:
+                continue
+            row[column] = _interpolate_cell(lower[column], upper[column], ratio)
+    row["IM_g"] = float(target_im)
+    row["IM"] = float(target_im)
+    row["success"] = True
+    row["Iffinish"] = True
+    if "Iffinish_X" in row.index:
+        row["Iffinish_X"] = True
+    if "Iffinish_Y" in row.index:
+        row["Iffinish_Y"] = True
+    return row
+
+
+def build_loss_intensity_targets(config: StudyConfig, ida: pd.DataFrame) -> pd.DataFrame:
+    """生成共同 λ 网格下每个体系对应的目标 Sa 表。
+
+    流程:
+    1. 读取 hazard 拟合参数。
+    2. 计算各体系在配置上限 ``max_sa_g`` 处对应的 λ。
+    3. 取其中较大的 λ 作为共同 λ 下限，保证所有体系目标 Sa 不超过上限。
+    4. 从小震年超越频率到该 λ 下限生成指定数量的离散 λ 点。
+    5. 对每个 λ 按各体系自己的危险性曲线反算目标 Sa。
+    6. 只保留位于已有 IDA 强度范围内的目标点，避免外推。
+    """
+    # 读取危险性曲线和拟合参数，拟合参数用于 Sa 与 λ 的双向转换。
+    hazard = _load_hazard_curve_for_loss(config)
+    fit_params = _load_hazard_fit_params(config)
+
+    # λ 上限取三水准锚点中的最大年超越频率，即默认小震 1/50。
+    lam_max = max(1.0 / float(value) for value in config.hazard_return_periods_year.values())
+    max_sa_g = float(config.loss_intensity_grid.max_sa_g)
+    lambda_at_max_sa: list[float] = []
+    for system in config.systems:
+        fit_row = fit_params[fit_params["system"].astype(str) == system]
+        if fit_row.empty:
+            continue
+        intercept = float(fit_row["intercept"].iloc[0])
+        slope = float(fit_row["slope"].iloc[0])
+        lambda_at_max_sa.append(float(np.exp(intercept + slope * np.log(max_sa_g))))
+    if not lambda_at_max_sa:
+        raise ValueError("无法根据 hazard_fit_params.csv 计算损失 λ 网格。")
+    # 共同 λ 下限取较大值，避免某个体系在同一 λ 下被推到超过 max_sa_g。
+    lam_min = max(lambda_at_max_sa)
+    if lam_min >= lam_max:
+        raise ValueError(
+            f"损失 λ 网格范围无效：Sa={max_sa_g:.3g}g 对应 λ={lam_min:.4g}，"
+            f"不小于 λ 上限 {lam_max:.4g}。"
+        )
+
+    # 按配置生成离散 λ 网格；当前默认取 20 个对数等距点。
+    num_points = max(2, int(config.loss_intensity_grid.num_points))
+    if str(config.loss_intensity_grid.scale).lower() == "linear":
+        lambda_values = np.linspace(lam_max, lam_min, num_points)
+    else:
+        lambda_values = np.geomspace(lam_max, lam_min, num_points)
+
+    # 对每个 λ 和结构体系生成目标 Sa。
+    rows: list[dict[str, float | str]] = []
+    for lam in lambda_values:
+        candidate_rows: list[dict[str, float | str]] = []
+        keep_lambda = True
+        for system in config.systems:
+            sys_ida = ida[ida["system"].astype(str) == system]
+            if sys_ida.empty:
+                keep_lambda = False
+                break
+
+            fit_row = fit_params[fit_params["system"].astype(str) == system]
+            if fit_row.empty:
+                keep_lambda = False
+                break
+            intercept = float(fit_row["intercept"].iloc[0])
+            slope = float(fit_row["slope"].iloc[0])
+            target_sa = float(np.exp((np.log(lam) - intercept) / slope))
+
+            im_min = float(sys_ida["IM_g"].astype(float).min())
+            im_max = float(sys_ida["IM_g"].astype(float).max())
+            if target_sa < im_min - 1.0e-10 or target_sa > im_max + 1.0e-10 or target_sa > max_sa_g + 1.0e-10:
+                keep_lambda = False
+                break
+
+            candidate_rows.append({
+                "system": system,
+                "annual_frequency": float(lam),
+                "return_period_year": float(1.0 / lam),
+                "IM_g": target_sa,
+                "target_sa_g": target_sa,
+                "target_source": LOSS_TARGET_SOURCE,
+            })
+        if keep_lambda:
+            rows.extend(candidate_rows)
+
+    targets = pd.DataFrame(rows)
+    output_path = project_root() / "results" / "loss_intensity_targets.csv"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    targets.to_csv(output_path, index=False)
+    return targets
+def interpolate_ida_to_loss_targets(config: StudyConfig, ida: pd.DataFrame, targets: pd.DataFrame) -> pd.DataFrame:
+    """把原始 IDA EDP 逐记录插值到共同 λ 对应的目标 Sa。"""
+
+    if ida.empty or targets.empty:
+        return ida.iloc[0:0].copy()
+    frames: list[pd.Series] = []
+    for target in targets.itertuples(index=False):
+        system = str(target.system)
+        system_ida = ida[ida["system"].astype(str) == system]
+        target_im = float(target.IM_g)
+        for _, record_group in system_ida.groupby("record", sort=False):
+            row = _interpolate_record_group(record_group, target_im)
+            if row is None:
+                continue
+            row["annual_frequency"] = float(target.annual_frequency)
+            row["return_period_year"] = float(target.return_period_year)
+            row["target_sa_g"] = float(target.target_sa_g)
+            row["loss_target_source"] = LOSS_TARGET_SOURCE
+            frames.append(row)
+    return pd.DataFrame(frames).reset_index(drop=True) if frames else ida.iloc[0:0].copy()
+
+
 def _collapse_info(config: StudyConfig, ida_csv: Path, output_dir: Path) -> tuple[Path, float | None, float]:
     """基于 MDOFModel CollapseAnalysis 拟合倒塌易损性并筛除倒塌记录。"""
 
@@ -572,6 +867,7 @@ def pelicun_case_output_dir(
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
     irreparable_residual_drift_ratio: float | None = None,
+    annual_frequency: float | None = None,
 ) -> Path:
     """返回当前命名规则下的 pelicun 单个损失工况输出目录。"""
 
@@ -579,6 +875,9 @@ def pelicun_case_output_dir(
     if irreparable_residual_drift_ratio is not None:
         safe_irreparable = _safe_case_value(irreparable_residual_drift_ratio, 3)
         output_root = output_root / f"irreparable_{safe_irreparable}"
+    if annual_frequency is not None:
+        safe_lambda = _safe_case_value(annual_frequency, 8)
+        output_root = output_root / f"lambda_{safe_lambda}"
     safe_im = _safe_case_value(im_value, 3)
     if system == "angle_mrf":
         safe_cost_factor = _safe_case_value(angle_cost_factor, 2)
@@ -593,6 +892,7 @@ def _pelicun_case_output_candidates(
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
     irreparable_residual_drift_ratio: float | None = None,
+    annual_frequency: float | None = None,
 ) -> list[Path]:
     """返回当前和旧版命名规则下可能存在的 pelicun 输出目录。"""
 
@@ -602,6 +902,7 @@ def _pelicun_case_output_candidates(
         angle_cost_factor,
         angle_time_factor,
         irreparable_residual_drift_ratio,
+        annual_frequency,
     )
     if system != "angle_mrf":
         legacy = pelicun_case_output_dir(system, im_value, angle_cost_factor, angle_time_factor, None)
@@ -624,6 +925,7 @@ def _existing_pelicun_case_output_dir(
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
     irreparable_residual_drift_ratio: float | None = None,
+    annual_frequency: float | None = None,
 ) -> Path:
     """优先返回已有分组损失文件的 pelicun 输出目录。"""
 
@@ -633,10 +935,27 @@ def _existing_pelicun_case_output_dir(
         angle_cost_factor,
         angle_time_factor,
         irreparable_residual_drift_ratio,
+        annual_frequency,
     )
     for candidate in candidates:
         if (candidate / "output" / "DV_repair_grp.zip").exists():
             return candidate
+    if annual_frequency is not None:
+        # 共同 λ 网格下，后续若重新拟合 hazard，当前目标 Sa 可能与既有 pelicun 输出目录中的
+        # IM 名称略有差异。构件贡献图真正需要的是同一 λ 工况的分组损失文件，因此在精确目录
+        # 未命中时，退回到该 λ 目录下搜索已有 DV_repair_grp.zip，避免静默画出空白图。
+        lambda_root = pelicun_case_output_dir(
+            system,
+            im_value,
+            angle_cost_factor,
+            angle_time_factor,
+            irreparable_residual_drift_ratio,
+            annual_frequency,
+        ).parent
+        if lambda_root.exists():
+            matches = sorted(lambda_root.glob("IM_*g/output/DV_repair_grp.zip"))
+            if matches:
+                return matches[0].parents[1]
     return candidates[0]
 
 
@@ -729,6 +1048,7 @@ def component_repair_cost_contributions(
     angle_cost_factor: float = 1.0,
     angle_time_factor: float = 1.0,
     irreparable_residual_drift_ratio: float | None = None,
+    annual_frequency: float | None = None,
 ) -> pd.DataFrame:
     """读取 pelicun 分组输出，按构件 ID 汇总平均维修费用贡献。
 
@@ -751,6 +1071,7 @@ def component_repair_cost_contributions(
         angle_cost_factor,
         angle_time_factor,
         irreparable_residual_drift_ratio,
+        annual_frequency,
     )
     group = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_grp.zip", compression="zip")
     columns = [
@@ -815,6 +1136,9 @@ def _aggregate_to_loss_rows(
     irreparable_residual_drift_ratio: float,
     source_record_count: int,
     output_dir: Path,
+    annual_frequency: float,
+    return_period_year: float,
+    target_sa_g: float,
 ) -> pd.DataFrame:
     """把 MDOFModel 的 pelicun 聚合损失样本转换为项目统一损失表。"""
 
@@ -904,6 +1228,10 @@ def _aggregate_to_loss_rows(
                 "system": system,
                 "record": f"pelicun_sample_{sample_index:04d}",
                 "IM_g": float(im_value),
+                "annual_frequency": float(annual_frequency),
+                "return_period_year": float(return_period_year),
+                "target_sa_g": float(target_sa_g),
+                "loss_target_source": LOSS_TARGET_SOURCE,
                 "angle_cost_factor": float(cost_factor),
                 "angle_time_factor": float(time_factor),
                 IRREPARABLE_RATIO_COLUMN: float(irreparable_residual_drift_ratio),
@@ -938,6 +1266,9 @@ def _replacement_loss_rows(
     irreparable_residual_drift_ratio: float,
     sample_count: int,
     source_record_count: int,
+    annual_frequency: float,
+    return_period_year: float,
+    target_sa_g: float,
 ) -> pd.DataFrame:
     """当某一强度层全部倒塌或无可用 EDP 时，生成替换状态损失样本。"""
 
@@ -948,6 +1279,10 @@ def _replacement_loss_rows(
                 "system": system,
                 "record": f"replacement_sample_{sample_index:04d}",
                 "IM_g": float(im_value),
+                "annual_frequency": float(annual_frequency),
+                "return_period_year": float(return_period_year),
+                "target_sa_g": float(target_sa_g),
+                "loss_target_source": LOSS_TARGET_SOURCE,
                 "angle_cost_factor": float(cost_factor),
                 "angle_time_factor": float(time_factor),
                 IRREPARABLE_RATIO_COLUMN: float(irreparable_residual_drift_ratio),
@@ -990,9 +1325,10 @@ def _run_system_loss(
 
     output_root = project_root() / "tmp" / "mdof_pelicun" / system
     collapse_source = collapse_ida if collapse_ida is not None else ida
-    ida_csv = _system_ida_csv(config, collapse_source, system, output_root)
-    filtered_csv, collapse_median, collapse_logstd = _collapse_info(config, ida_csv, output_root)
-    filtered = pd.read_csv(filtered_csv)
+    collapse_csv = _system_ida_csv(config, collapse_source, system, output_root)
+    _, collapse_median, collapse_logstd = _collapse_info(config, collapse_csv, output_root)
+    loss_ida_csv = _system_ida_csv(config, ida, system, output_root / "loss_targets")
+    filtered = pd.read_csv(loss_ida_csv)
     if filtered.empty:
         return []
     edp_types = _custom_angle_edp_types_for_system(config, system)
@@ -1007,25 +1343,41 @@ def _run_system_loss(
     frames: list[pd.DataFrame] = []
 
     assessments: dict[float, ProjectPelicunLossAssessment] = {}
-    case_rows: list[tuple[float, float, float, float]] = []
-    for im_value in sorted(ida.loc[ida["system"] == system, "IM_g"].astype(float).unique()):
-        ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
+    case_rows: list[tuple[float, float, float, float, float, float, float]] = []
+    target_column = "annual_frequency" if "annual_frequency" in ida.columns else "IM_g"
+    for target_value in sorted(ida.loc[ida["system"] == system, target_column].astype(float).unique(), reverse=target_column == "annual_frequency"):
+        ida_group = ida[(ida["system"] == system) & np.isclose(ida[target_column].astype(float), target_value)]
         if ida_group.empty:
             continue
+        im_value = float(ida_group["IM_g"].astype(float).iloc[0])
+        annual_frequency = float(ida_group["annual_frequency"].astype(float).iloc[0]) if "annual_frequency" in ida_group.columns else float("nan")
+        return_period_year = float(ida_group["return_period_year"].astype(float).iloc[0]) if "return_period_year" in ida_group.columns else float("nan")
+        target_sa_g = float(ida_group["target_sa_g"].astype(float).iloc[0]) if "target_sa_g" in ida_group.columns else im_value
         cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
         time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
         for irreparable_ratio in config.loss.irreparable_residual_drift_ratios:
             for cost_factor in cost_factors:
                 for time_factor in time_factors:
-                    case_rows.append((float(im_value), float(cost_factor), float(time_factor), float(irreparable_ratio)))
+                    case_rows.append((
+                        float(im_value),
+                        float(cost_factor),
+                        float(time_factor),
+                        float(irreparable_ratio),
+                        float(annual_frequency),
+                        float(return_period_year),
+                        float(target_sa_g),
+                    ))
 
-    for im_value, cost_factor, time_factor, irreparable_ratio in tqdm(
+    for im_value, cost_factor, time_factor, irreparable_ratio, annual_frequency, return_period_year, target_sa_g in tqdm(
         case_rows,
         desc=f"Loss {system}",
         unit="case",
         dynamic_ncols=True,
     ):
-        ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
+        if "annual_frequency" in ida.columns and np.isfinite(annual_frequency):
+            ida_group = ida[(ida["system"] == system) & np.isclose(ida["annual_frequency"].astype(float), annual_frequency)]
+        else:
+            ida_group = ida[(ida["system"] == system) & np.isclose(ida["IM_g"].astype(float), im_value)]
         if irreparable_ratio not in assessments:
             assessments[irreparable_ratio] = ProjectPelicunLossAssessment(
                 NumOfStories=config.num_stories,
@@ -1036,7 +1388,7 @@ def _run_system_loss(
                 IrreparableMedian=irreparable_ratio,
             )
         assessment = assessments[irreparable_ratio]
-        output_dir = pelicun_case_output_dir(system, im_value, cost_factor, time_factor, irreparable_ratio)
+        output_dir = pelicun_case_output_dir(system, im_value, cost_factor, time_factor, irreparable_ratio, annual_frequency)
         custom_components = _custom_components_for_system(
             config,
             system,
@@ -1046,7 +1398,7 @@ def _run_system_loss(
 
         try:
             results = assessment.LossAssessment(
-                IdaCsv=filtered_csv,
+                IdaCsv=loss_ida_csv,
                 ImLevel=float(im_value),
                 StructuralCmp=struct_cmp,
                 CustomComponents=custom_components,
@@ -1071,6 +1423,9 @@ def _run_system_loss(
                     float(irreparable_ratio),
                     config.loss.samples_per_case,
                     len(ida_group),
+                    float(annual_frequency),
+                    float(return_period_year),
+                    float(target_sa_g),
                 )
             )
         else:
@@ -1085,6 +1440,9 @@ def _run_system_loss(
                     float(irreparable_ratio),
                     len(ida_group),
                     output_dir,
+                    float(annual_frequency),
+                    float(return_period_year),
+                    float(target_sa_g),
                 )
             )
     return frames
@@ -1093,9 +1451,9 @@ def _run_system_loss(
 def _expected_loss_case_index(config: StudyConfig, ida: pd.DataFrame) -> pd.MultiIndex:
     """根据当前 IDA 结果生成损失评估应覆盖的工况索引。"""
 
-    index_names = ["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "IM_g"]
+    index_names = ["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "annual_frequency"]
     rows: list[tuple[str, float, float, float, float]] = []
-    if ida.empty or "system" not in ida.columns or "IM_g" not in ida.columns:
+    if ida.empty or "system" not in ida.columns:
         return pd.MultiIndex.from_tuples([], names=index_names)
     for system in config.systems:
         system_ida = ida.loc[ida["system"] == system]
@@ -1103,18 +1461,19 @@ def _expected_loss_case_index(config: StudyConfig, ida: pd.DataFrame) -> pd.Mult
             continue
         cost_factors = config.loss.angle_cost_factor_scenarios if system == "angle_mrf" else [1.0]
         time_factors = config.loss.angle_time_factor_scenarios if system == "angle_mrf" else [1.0]
-        im_values = sorted(system_ida["IM_g"].astype(float).round(8).unique())
+        target_column = "annual_frequency" if "annual_frequency" in system_ida.columns else "IM_g"
+        target_values = sorted(system_ida[target_column].astype(float).round(12).unique(), reverse=target_column == "annual_frequency")
         for irreparable_ratio in config.loss.irreparable_residual_drift_ratios:
             for cost_factor in cost_factors:
                 for time_factor in time_factors:
-                    for im_value in im_values:
+                    for target_value in target_values:
                         rows.append(
                             (
                                 system,
                                 round(float(cost_factor), 8),
                                 round(float(time_factor), 8),
                                 round(float(irreparable_ratio), 8),
-                                round(float(im_value), 8),
+                                round(float(target_value), 12),
                             )
                         )
     return pd.MultiIndex.from_tuples(rows, names=index_names)
@@ -1126,6 +1485,10 @@ def _required_loss_columns() -> set[str]:
     return {
         "system",
         "IM_g",
+        "annual_frequency",
+        "return_period_year",
+        "target_sa_g",
+        "loss_target_source",
         "angle_cost_factor",
         "angle_time_factor",
         IRREPARABLE_RATIO_COLUMN,
@@ -1143,7 +1506,7 @@ def _required_loss_columns() -> set[str]:
 def _loss_case_index_from_frame(loss: pd.DataFrame) -> pd.MultiIndex:
     """从损失结果表中提取标准化的 ``system-factor-IM`` 工况索引。"""
 
-    index_columns = ["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "IM_g"]
+    index_columns = ["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "annual_frequency"]
     required_columns = set(index_columns)
     if loss.empty or not required_columns.issubset(loss.columns):
         return pd.MultiIndex.from_tuples([], names=index_columns)
@@ -1152,7 +1515,7 @@ def _loss_case_index_from_frame(loss: pd.DataFrame) -> pd.MultiIndex:
     normalized["angle_cost_factor"] = normalized["angle_cost_factor"].astype(float).round(8)
     normalized["angle_time_factor"] = normalized["angle_time_factor"].astype(float).round(8)
     normalized[IRREPARABLE_RATIO_COLUMN] = normalized[IRREPARABLE_RATIO_COLUMN].astype(float).round(8)
-    normalized["IM_g"] = normalized["IM_g"].astype(float).round(8)
+    normalized["annual_frequency"] = normalized["annual_frequency"].astype(float).round(12)
     return pd.MultiIndex.from_frame(normalized.drop_duplicates())
 
 
@@ -1179,11 +1542,11 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
         return pd.DataFrame()
     observed = loss.copy()
     observed["system"] = observed["system"].astype(str)
-    observed["IM_g"] = observed["IM_g"].astype(float).round(8)
+    observed["annual_frequency"] = observed["annual_frequency"].astype(float).round(12)
     observed["angle_cost_factor"] = observed["angle_cost_factor"].astype(float).round(8)
     observed["angle_time_factor"] = observed["angle_time_factor"].astype(float).round(8)
     observed[IRREPARABLE_RATIO_COLUMN] = observed[IRREPARABLE_RATIO_COLUMN].astype(float).round(8)
-    counts = observed.groupby(["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "IM_g"]).size()
+    counts = observed.groupby(["system", "angle_cost_factor", "angle_time_factor", IRREPARABLE_RATIO_COLUMN, "annual_frequency"]).size()
     complete = expected.intersection(counts[counts >= config.loss.samples_per_case].index)
     if len(complete) == 0:
         return pd.DataFrame()
@@ -1195,7 +1558,7 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
             round(float(row.angle_cost_factor), 8),
             round(float(row.angle_time_factor), 8),
             round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8),
-            round(float(row.IM_g), 8),
+            round(float(row.annual_frequency), 12),
         )
         in complete_keys
         for row in observed.itertuples(index=False)
@@ -1204,7 +1567,7 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
 
 
 def missing_loss_case_index(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> pd.MultiIndex:
-    """返回损失评估中仍缺失的 ``system-angle_cost_factor-angle_time_factor-IM`` 工况。"""
+    """返回损失评估中仍缺失的 ``system-factor-lambda`` 工况。"""
 
     expected = _expected_loss_case_index(config, ida)
     reusable = reusable_loss_results(config, ida, loss_path)
@@ -1216,9 +1579,10 @@ def filter_ida_for_loss_cases(ida: pd.DataFrame, cases: pd.MultiIndex) -> pd.Dat
 
     if ida.empty or len(cases) == 0:
         return ida.iloc[0:0].copy()
-    needed = {(str(system), round(float(im_value), 8)) for system, _, _, _, im_value in cases.to_list()}
+    needed = {(str(system), round(float(annual_frequency), 12)) for system, _, _, _, annual_frequency in cases.to_list()}
+    target_column = "annual_frequency" if "annual_frequency" in ida.columns else "IM_g"
     mask = [
-        (str(row.system), round(float(row.IM_g), 8)) in needed
+        (str(row.system), round(float(getattr(row, target_column)), 12)) in needed
         for row in ida.itertuples(index=False)
     ]
     return ida.loc[mask].copy().reset_index(drop=True)
@@ -1240,7 +1604,7 @@ def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) ->
             round(float(row.angle_cost_factor), 8),
             round(float(row.angle_time_factor), 8),
             round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8),
-            round(float(row.IM_g), 8),
+            round(float(row.annual_frequency), 12),
         )
         for row in new.itertuples(index=False)
     }
@@ -1250,7 +1614,7 @@ def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) ->
             round(float(row.angle_cost_factor), 8),
             round(float(row.angle_time_factor), 8),
             round(float(getattr(row, IRREPARABLE_RATIO_COLUMN)), 8),
-            round(float(row.IM_g), 8),
+            round(float(row.annual_frequency), 12),
         )
         not in new_keys
         for row in existing.itertuples(index=False)
@@ -1258,7 +1622,7 @@ def merge_incremental_loss_results(existing: pd.DataFrame, new: pd.DataFrame) ->
     merged = pd.concat([existing.loc[keep], new], ignore_index=True)
     sort_columns = [
         column
-        for column in ["system", IRREPARABLE_RATIO_COLUMN, "IM_g", "angle_cost_factor", "angle_time_factor", "record"]
+        for column in ["system", IRREPARABLE_RATIO_COLUMN, "annual_frequency", "IM_g", "angle_cost_factor", "angle_time_factor", "record"]
         if column in merged.columns
     ]
     return merged.sort_values(sort_columns).reset_index(drop=True)

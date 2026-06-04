@@ -40,6 +40,12 @@ def summarize_resilience(config: StudyConfig, loss: pd.DataFrame) -> pd.DataFram
     if loss.empty:
         return pd.DataFrame()
     group_cols = ["system", "IM_g", "angle_cost_factor", "angle_time_factor"]
+    if "annual_frequency" in loss.columns:
+        group_cols.append("annual_frequency")
+    if "return_period_year" in loss.columns:
+        group_cols.append("return_period_year")
+    if "target_sa_g" in loss.columns:
+        group_cols.append("target_sa_g")
     if IRREPARABLE_RATIO_COLUMN in loss.columns:
         group_cols.append(IRREPARABLE_RATIO_COLUMN)
     rows = []

@@ -765,19 +765,24 @@ def plot_hazard(config: StudyConfig, out: Path) -> None:
 
     curve_path = project_root() / "results" / "hazard_curve.csv"
     anchors_path = project_root() / "results" / "hazard_anchors.csv"
+    targets_path = project_root() / "results" / "loss_intensity_targets.csv"
     if not curve_path.exists():
         return
     curve = pd.read_csv(curve_path)
     anchors = pd.read_csv(anchors_path)
+    targets = pd.read_csv(targets_path) if targets_path.exists() else pd.DataFrame()
     curve = _filter_configured_systems(curve, config)
     anchors = _filter_configured_systems(anchors, config)
+    targets = _filter_configured_systems(targets, config) if not targets.empty else targets
     _style()
     fig, ax = _subplots()
+    loss_marker_used = False
     if "system" in curve.columns:
         systems = _configured_systems(config, curve["system"])
         for system in systems:
             system_curve = curve[curve["system"].astype(str) == system].sort_values("sa_g")
             system_anchors = anchors[anchors["system"].astype(str) == system] if "system" in anchors.columns else anchors
+            system_targets = targets[targets["system"].astype(str) == system] if not targets.empty and "system" in targets.columns else pd.DataFrame()
             color = _system_color(system)
             ax.loglog(
                 system_curve["sa_g"],
@@ -796,6 +801,19 @@ def plot_hazard(config: StudyConfig, out: Path) -> None:
                 s=20,
                 zorder=3,
             )
+            if not system_targets.empty and {"target_sa_g", "annual_frequency"}.issubset(system_targets.columns):
+                ax.scatter(
+                    system_targets["target_sa_g"],
+                    system_targets["annual_frequency"],
+                    facecolors="none",
+                    edgecolors=color,
+                    linewidth=0.75,
+                    s=18,
+                    marker="o",
+                    zorder=4,
+                    label="Loss target Sa" if not loss_marker_used else "_nolegend_",
+                )
+                loss_marker_used = True
         ax.legend(loc="best", fontsize=8)
     else:
         ax.loglog(curve["sa_g"], curve["annual_frequency"], color=_darken(BASE_COLORS["green"], 0.50), linewidth=1.35)
@@ -808,7 +826,20 @@ def plot_hazard(config: StudyConfig, out: Path) -> None:
             s=20,
             zorder=3,
         )
+        if not targets.empty and {"target_sa_g", "annual_frequency"}.issubset(targets.columns):
+            ax.scatter(
+                targets["target_sa_g"],
+                targets["annual_frequency"],
+                facecolors="none",
+                edgecolors=_darken(BASE_COLORS["green"], 0.45),
+                linewidth=0.75,
+                s=18,
+                marker="o",
+                zorder=4,
+                label="Loss target Sa",
+            )
     ax.set_xlabel(r"$S_a(T_1)$ (g)")
+    ax.set_xlim(right=float(config.loss_intensity_grid.max_sa_g))
     _format_annual_frequency_axis(ax, config)
     _save(fig, out / "13_hazard_curve.pdf")
 
@@ -820,6 +851,8 @@ def _bar_axis_position(sa: float, im_values: list[float]) -> float:
     positions = np.arange(len(values), dtype=float)
     if len(values) < 2:
         return float(positions[0]) if len(values) else 0.0
+    if values[0] > values[-1]:
+        return float((len(values) - 1) - _bar_axis_position(sa, list(values[::-1])))
     if sa <= values[0]:
         slope = (positions[1] - positions[0]) / (values[1] - values[0])
         return float(positions[0] + (sa - values[0]) * slope)
@@ -827,6 +860,22 @@ def _bar_axis_position(sa: float, im_values: list[float]) -> float:
         slope = (positions[-1] - positions[-2]) / (values[-1] - values[-2])
         return float(positions[-1] + (sa - values[-1]) * slope)
     return float(np.interp(sa, values, positions))
+
+
+def _loss_x_values(base: pd.DataFrame) -> tuple[str, list[float], list[str]]:
+    """返回损失类图件使用的共同横轴。
+
+    新损失流程使用共同年均超越频率，因此横轴显示重现期；旧结果缺少
+    ``annual_frequency`` 时回退到原来的 Sa/IM 横轴。
+    """
+
+    if "annual_frequency" in base.columns and base["annual_frequency"].notna().any():
+        frequencies = sorted(base["annual_frequency"].astype(float).unique(), reverse=True)
+        labels = [f"{1.0 / value:.0f}" if value > 0.0 else "" for value in frequencies]
+        return "annual_frequency", frequencies, labels
+    im_values = sorted(base["IM_g"].astype(float).unique())
+    labels = [f"{value:.2g}" for value in im_values]
+    return "IM_g", im_values, labels
 
 
 def _grouped_bar_layout(system_count: int) -> tuple[float, np.ndarray]:
@@ -840,26 +889,34 @@ def _grouped_bar_layout(system_count: int) -> tuple[float, np.ndarray]:
     return width, offsets
 
 
-def _add_return_period_lines(ax: plt.Axes, im_values: list[float], config: StudyConfig | None = None) -> None:
+def _add_return_period_lines(
+    ax: plt.Axes,
+    x_values: list[float],
+    config: StudyConfig | None = None,
+    x_column: str = "IM_g",
+) -> None:
     """在维修损失柱状图中标出小震、中震和大震对应的 Sa 位置。"""
 
     anchors_path = project_root() / "results" / "hazard_anchors.csv"
-    if not anchors_path.exists() or not im_values:
+    if not anchors_path.exists() or not x_values:
         return
     anchors = pd.read_csv(anchors_path)
     if not {"sa_g", "annual_frequency"}.issubset(anchors.columns):
         return
     if config is not None:
         anchors = _filter_configured_systems(anchors, config)
+    if x_column == "annual_frequency":
+        anchors = anchors.sort_values("annual_frequency").drop_duplicates("annual_frequency")
     y_top = ax.get_ylim()[1]
     for _, row in anchors.sort_values("sa_g").iterrows():
         annual_frequency = float(row["annual_frequency"])
         if annual_frequency <= 0.0:
             continue
-        x_pos = _bar_axis_position(float(row["sa_g"]), im_values)
+        target_value = float(row["annual_frequency"]) if x_column == "annual_frequency" else float(row["sa_g"])
+        x_pos = _bar_axis_position(target_value, x_values)
         label = f"{int(round(1.0 / annual_frequency))}-year"
         color = "#777777"
-        if "system" in row.index:
+        if x_column != "annual_frequency" and "system" in row.index:
             system = str(row["system"])
             label = f"{_short_system_label(system)} {label}"
             color = _darken(_system_color(system), 0.35)
@@ -1348,6 +1405,7 @@ def _add_probability_cdf_curves(
     systems: list[str],
     im_values: list[float],
     out: Path,
+    x_column: str = "IM_g",
 ) -> tuple[plt.Axes, list[Line2D]]:
     """在损失柱状图右轴叠加倒塌和不可修复概率 CDF 曲线。"""
 
@@ -1360,10 +1418,6 @@ def _add_probability_cdf_curves(
     if not im_values:
         return probability_ax, []
 
-    min_sa = max(0.01, min(im_values) * 0.60)
-    max_sa = max(im_values) * 1.08
-    sa_grid = np.linspace(min_sa, max_sa, 240)
-    x_grid = [_bar_axis_position(sa, im_values) for sa in sa_grid]
     collapse_params = _load_or_fit_collapse_fragility(config, out)
     irreparable_params = _fit_irreparable_fragility(config, loss, out)
     has_collapse_curve = False
@@ -1371,6 +1425,23 @@ def _add_probability_cdf_curves(
 
     for system in systems:
         color = _darken(_system_color(system), 0.35)
+        if x_column == "annual_frequency" and {"annual_frequency", "target_sa_g"}.issubset(loss.columns):
+            system_points = (
+                loss[loss["system"].astype(str) == system]
+                .groupby("annual_frequency", as_index=False)["target_sa_g"]
+                .mean()
+            )
+            system_points = system_points[system_points["annual_frequency"].astype(float).isin([float(v) for v in im_values])]
+            system_points = system_points.sort_values("annual_frequency", ascending=False)
+            sa_grid = system_points["target_sa_g"].to_numpy(dtype=float)
+            x_grid = [_bar_axis_position(float(value), im_values) for value in system_points["annual_frequency"].to_numpy(dtype=float)]
+        else:
+            min_sa = max(0.01, min(im_values) * 0.60)
+            max_sa = max(im_values) * 1.08
+            sa_grid = np.linspace(min_sa, max_sa, 240)
+            x_grid = [_bar_axis_position(sa, im_values) for sa in sa_grid]
+        if len(sa_grid) == 0:
+            continue
         collapse_row = collapse_params[collapse_params["system"] == system]
         if not collapse_row.empty:
             median = float(collapse_row.iloc[0]["median_g"])
@@ -1411,6 +1482,100 @@ def _add_probability_cdf_curves(
     return probability_ax, legend_handles
 
 
+def _plot_collapse_irreparable_probability(
+    config: StudyConfig,
+    base: pd.DataFrame,
+    systems: list[str],
+    x_values: list[float],
+    x_column: str,
+    x_labels: list[str],
+    out: Path,
+    file_suffix: str = "",
+    irreparable_ratio: float | None = None,
+) -> None:
+    """把倒塌概率和不可修复概率单独绘制为重现期横轴曲线图。"""
+
+    if not x_values:
+        return
+    collapse_params = _load_or_fit_collapse_fragility(config, out)
+    irreparable_params = _fit_irreparable_fragility(config, base, out)
+    _style()
+    fig, ax = _subplots()
+    x_positions = np.arange(len(x_values), dtype=float)
+    has_line = False
+    for system in systems:
+        system_color = _system_color(system)
+        if x_column == "annual_frequency" and {"annual_frequency", "target_sa_g"}.issubset(base.columns):
+            system_points = (
+                base[base["system"].astype(str) == system]
+                .groupby("annual_frequency", as_index=False)["target_sa_g"]
+                .mean()
+                .set_index("annual_frequency")
+            )
+            sa_values = np.asarray(
+                [float(system_points.loc[value, "target_sa_g"]) if value in system_points.index else np.nan for value in x_values],
+                dtype=float,
+            )
+        else:
+            sa_values = np.asarray(x_values, dtype=float)
+
+        collapse_row = collapse_params[collapse_params["system"].astype(str) == system]
+        if not collapse_row.empty:
+            collapse_probability = _lognormal_probability(
+                sa_values,
+                float(collapse_row.iloc[0]["median_g"]),
+                float(collapse_row.iloc[0]["logstd"]),
+            )
+            ax.plot(
+                x_positions,
+                collapse_probability,
+                color=system_color,
+                linestyle="-",
+                marker=_system_marker(system),
+                linewidth=1.15,
+                markersize=3.2,
+                label=f"{_short_system_label(system)} collapse",
+            )
+            has_line = True
+
+        irreparable_row = irreparable_params[irreparable_params["system"].astype(str) == system]
+        if IRREPARABLE_RATIO_COLUMN in irreparable_row.columns and irreparable_ratio is not None:
+            irreparable_row = irreparable_row[
+                np.isclose(irreparable_row[IRREPARABLE_RATIO_COLUMN].astype(float), float(irreparable_ratio))
+            ]
+        if not irreparable_row.empty:
+            irreparable_probability = _lognormal_probability(
+                sa_values,
+                float(irreparable_row.iloc[0]["median_g"]),
+                float(irreparable_row.iloc[0]["logstd"]),
+            )
+            ax.plot(
+                x_positions,
+                irreparable_probability,
+                color=system_color,
+                linestyle="--",
+                marker=_system_marker(system),
+                linewidth=1.15,
+                markersize=3.2,
+                label=f"{_short_system_label(system)} irreparable",
+            )
+            has_line = True
+    if not has_line:
+        plt.close(fig)
+        return
+    ax.set_xticks(x_positions)
+    ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
+    ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
+    ax.set_ylabel("Probability")
+    ax.set_ylim(0.0, 1.02)
+    ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
+    if irreparable_ratio is not None:
+        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
+    _add_return_period_lines(ax, x_values, config, x_column=x_column)
+    ax.legend(loc="best", fontsize=7.5, frameon=False)
+    _save(fig, out / f"16_collapse_irreparable_probability{file_suffix}.pdf")
+
+
 def _external_legend(ax: plt.Axes, handles: list, *, anchor_x: float = 1.16) -> None:
     """在图外右侧布置统一图例。"""
 
@@ -1443,6 +1608,7 @@ def _design_level_targets(
     config: StudyConfig,
     im_values: list[float],
     system: str | None = None,
+    x_column: str = "IM_g",
 ) -> list[dict[str, float | str]]:
     """读取危险性锚点，并匹配最接近的已有损失 IM 点。"""
 
@@ -1467,14 +1633,16 @@ def _design_level_targets(
     for level in ordered_levels:
         row = anchors_by_level[level]
         target_sa = float(row.sa_g)
-        selected_im = float(im_array[np.argmin(np.abs(im_array - target_sa))])
         annual_frequency = float(row.annual_frequency)
+        selected_value = annual_frequency if x_column == "annual_frequency" else target_sa
+        selected_im = float(im_array[np.argmin(np.abs(im_array - selected_value))])
         return_period = int(round(1.0 / annual_frequency)) if annual_frequency > 0.0 else 0
         targets.append(
             {
                 "level": level,
                 "target_sa_g": target_sa,
                 "selected_im_g": selected_im,
+                "selected_annual_frequency": selected_im if x_column == "annual_frequency" else annual_frequency,
                 "return_period_year": return_period,
             }
         )
@@ -1486,10 +1654,11 @@ def _representative_design_level_targets(
     im_values: list[float],
     high_level_count: int = 3,
     system: str | None = None,
+    x_column: str = "IM_g",
 ) -> list[dict[str, float | str]]:
     """选择设计烈度和若干更高烈度，避免曲线过于拥挤。"""
 
-    targets = _design_level_targets(config, im_values, system=system)
+    targets = _design_level_targets(config, im_values, system=system, x_column=x_column)
     im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
     if im_array.size == 0:
         return targets
@@ -1559,6 +1728,7 @@ def _plot_loss_cdf_axis(
     value_column: str,
     value_scale: float,
     xlabel: str,
+    x_column: str = "IM_g",
     *,
     show_legend: bool = True,
 ) -> None:
@@ -1568,7 +1738,7 @@ def _plot_loss_cdf_axis(
     line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
     for index, (target, color) in enumerate(zip(targets, colors)):
         selected_im = float(target["selected_im_g"])
-        group = system_loss[np.isclose(system_loss["IM_g"].astype(float), selected_im)]
+        group = system_loss[np.isclose(system_loss[x_column].astype(float), selected_im)]
         x, y = _empirical_cdf(group[value_column] / value_scale)
         if x.size == 0:
             continue
@@ -1593,6 +1763,7 @@ def _plot_repair_cdf_by_system(
     base: pd.DataFrame,
     systems: list[str],
     im_values: list[float],
+    x_column: str,
     out: Path,
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
@@ -1604,7 +1775,7 @@ def _plot_repair_cdf_by_system(
         return
     order = {"mrf": 23, "angle_mrf": 24, "model_SC_angle_mrf": 25}
     for system in systems:
-        targets = _representative_design_level_targets(config, im_values, system=system)
+        targets = _representative_design_level_targets(config, im_values, system=system, x_column=x_column)
         if not targets:
             continue
         system_loss = base[base["system"].astype(str) == system].copy()
@@ -1618,6 +1789,7 @@ def _plot_repair_cdf_by_system(
             "repair_cost_total_usd",
             1000.0,
             "Repair cost (kUSD)",
+            x_column,
             show_legend=False,
         )
         _plot_loss_cdf_axis(
@@ -1627,6 +1799,7 @@ def _plot_repair_cdf_by_system(
             "repair_time_days",
             1.0,
             "Repair time (days)",
+            x_column,
             show_legend=False,
         )
         axes[1].set_ylabel("")
@@ -1669,6 +1842,7 @@ def _plot_recovery_fraction_by_system(
     base: pd.DataFrame,
     systems: list[str],
     im_values: list[float],
+    x_column: str,
     out: Path,
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
@@ -1683,7 +1857,7 @@ def _plot_recovery_fraction_by_system(
     line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
     order = {"mrf": 26, "angle_mrf": 27, "model_SC_angle_mrf": 28}
     for system in systems:
-        targets = _representative_design_level_targets(config, im_values, system=system)
+        targets = _representative_design_level_targets(config, im_values, system=system, x_column=x_column)
         if not targets:
             continue
         colors = _representative_target_colors(len(targets))
@@ -1694,7 +1868,7 @@ def _plot_recovery_fraction_by_system(
         fig, ax = _subplots()
         for index, (target, color) in enumerate(zip(targets, colors)):
             selected_im = float(target["selected_im_g"])
-            group = system_loss[np.isclose(system_loss["IM_g"].astype(float), selected_im)]
+            group = system_loss[np.isclose(system_loss[x_column].astype(float), selected_im)]
             if group.empty:
                 continue
             ax.plot(
@@ -1724,10 +1898,11 @@ def _story_loss_targets(
     config: StudyConfig,
     im_values: list[float],
     system: str | None = None,
+    x_column: str = "IM_g",
 ) -> list[dict[str, float | str]]:
     """为层损失分解图选择 5 个代表性烈度。"""
 
-    design_targets = _design_level_targets(config, im_values, system=system)
+    design_targets = _design_level_targets(config, im_values, system=system, x_column=x_column)
     im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
     selected_ims = {round(float(target["selected_im_g"]), 8) for target in design_targets}
     high_candidates = im_array[im_array > (max(selected_ims) if selected_ims else 0.0) + 1.0e-8]
@@ -1767,13 +1942,14 @@ def _story_repair_cost_breakdown(
     system: str,
     im_value: float,
     irreparable_residual_drift_ratio: float | None = None,
+    annual_frequency: float | None = None,
 ) -> pd.DataFrame:
     """读取 pelicun 逐样本输出并按楼层汇总维修费用。
 
     这里只统计 ``Cost-*`` 构件维修费用列，显式跳过倒塌和不可修复重建列。
     """
 
-    output_dir = _existing_pelicun_case_output_dir(system, im_value, 1.0, 1.0, irreparable_residual_drift_ratio)
+    output_dir = _existing_pelicun_case_output_dir(system, im_value, 1.0, 1.0, irreparable_residual_drift_ratio, annual_frequency)
     sample = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_sample.zip", compression="zip")
     columns = ["story", "structural_cost_usd", "nonstructural_cost_usd"]
     if sample.empty:
@@ -1812,6 +1988,7 @@ def _plot_story_loss_breakdown_by_system(
     config: StudyConfig,
     systems: list[str],
     im_values: list[float],
+    x_column: str,
     out: Path,
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
@@ -1820,19 +1997,21 @@ def _plot_story_loss_breakdown_by_system(
 
     order = {"mrf": 29, "angle_mrf": 30, "model_SC_angle_mrf": 31}
     for system in systems:
-        targets = _story_loss_targets(config, im_values, system=system)
+        targets = _story_loss_targets(config, im_values, system=system, x_column=x_column)
         if not targets:
             continue
         records = []
         for target_index, target in enumerate(targets):
             selected_im = float(target["selected_im_g"])
-            breakdown = _story_repair_cost_breakdown(config, system, selected_im, irreparable_ratio)
+            target_sa = float(target.get("target_sa_g", selected_im))
+            annual_frequency = float(target.get("selected_annual_frequency", np.nan)) if x_column == "annual_frequency" else None
+            breakdown = _story_repair_cost_breakdown(config, system, target_sa, irreparable_ratio, annual_frequency)
             if breakdown.empty:
                 continue
             breakdown = breakdown.copy()
             breakdown["target_index"] = target_index
             breakdown["label"] = _target_label(target)
-            breakdown["IM_g"] = selected_im
+            breakdown["IM_g"] = target_sa
             records.append(breakdown)
         if not records:
             continue
@@ -1953,6 +2132,7 @@ def _plot_component_loss_contributions(
     config: StudyConfig,
     systems: list[str],
     im_values: list[float],
+    x_column: str,
     out: Path,
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
@@ -1964,7 +2144,7 @@ def _plot_component_loss_contributions(
         system_targets = {
             system: target
             for system in systems
-            for target in _design_level_targets(config, im_values, system=system)
+            for target in _design_level_targets(config, im_values, system=system, x_column=x_column)
             if str(target["level"]) == str(level)
         }
         if not system_targets:
@@ -1979,18 +2159,21 @@ def _plot_component_loss_contributions(
                 _plot_component_contribution_axis(ax, pd.DataFrame(), system)
                 continue
             selected_im = float(target["selected_im_g"])
+            target_sa = float(target.get("target_sa_g", selected_im))
+            annual_frequency = float(target.get("selected_annual_frequency", np.nan)) if x_column == "annual_frequency" else None
             contribution = component_repair_cost_contributions(
                 config,
                 system,
-                selected_im,
+                target_sa,
                 angle_cost_factor=1.0,
                 angle_time_factor=1.0,
                 irreparable_residual_drift_ratio=irreparable_ratio,
+                annual_frequency=annual_frequency,
             )
             _plot_component_contribution_axis(ax, contribution, system)
             ax.set_title(
                 f"{_system_label(system)}\n"
-                rf"$S_a$={float(target['target_sa_g']):.3f} g; IM={selected_im:.3f} g"
+                rf"$S_a$={target_sa:.3f} g; RP={float(target['return_period_year']):.0f} yr"
             )
             ax.set_xlabel("Component")
         axes[0].set_ylabel("Mean repair cost (kUSD)")
@@ -2012,26 +2195,28 @@ def _plot_mean_repair_time(
     config: StudyConfig,
     base: pd.DataFrame,
     systems: list[str],
-    im_values: list[float],
+    x_values: list[float],
+    x_column: str,
+    x_labels: list[str],
     out: Path,
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
     """绘制平均顺序维修时间组成图，并叠加倒塌和不可修复概率 CDF。"""
 
-    required = {"system", "IM_g", *[column for column, _, _, _ in TIME_STACK_COLUMNS]}
-    if not required.issubset(base.columns) or not im_values:
+    required = {"system", x_column, *[column for column, _, _, _ in TIME_STACK_COLUMNS]}
+    if not required.issubset(base.columns) or not x_values:
         return
     fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
-    x = np.arange(len(im_values), dtype=float)
+    x = np.arange(len(x_values), dtype=float)
     width, offsets = _grouped_bar_layout(len(systems))
-    summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _, _ in TIME_STACK_COLUMNS]].mean()
+    summary = base.groupby(["system", x_column], as_index=False)[[column for column, _, _, _ in TIME_STACK_COLUMNS]].mean()
     for offset, system in zip(offsets, systems):
-        system_summary = summary[summary["system"] == system].set_index("IM_g")
+        system_summary = summary[summary["system"] == system].set_index(x_column)
         positions = x + offset
-        bottom = np.zeros(len(im_values), dtype=float)
+        bottom = np.zeros(len(x_values), dtype=float)
         for column, _, color, hatch in TIME_STACK_COLUMNS:
-            values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values])
+            values = np.array([float(system_summary.loc[value, column]) if value in system_summary.index else 0.0 for value in x_values])
             ax.bar(
                 positions,
                 values,
@@ -2049,24 +2234,18 @@ def _plot_mean_repair_time(
     ]
 
     ax.set_xticks(x)
-    ax.set_xticklabels(
-        [f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values],
-        rotation=45,
-        ha="right",
-        rotation_mode="anchor",
-    )
-    ax.set_xlabel(r"$S_a(T_1)$ (g)")
+    ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
+    ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
     ax.set_ylabel("Mean sequential repair time (days)")
     if irreparable_ratio is not None:
         ax.set_title(_irreparable_ratio_label(irreparable_ratio))
-    _add_return_period_lines(ax, im_values, config)
+    _add_return_period_lines(ax, x_values, config, x_column=x_column)
     fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
-    _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
     note_handles = []
     if systems:
         order_text = ", ".join(_short_system_label(system) for system in systems)
         note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-    _external_legend(ax, component_handles + probability_handles + note_handles)
+    _external_legend(ax, component_handles + note_handles)
     _save(fig, out / f"15_mean_repair_time{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
 
 
@@ -2084,21 +2263,21 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             base = _filter_irreparable_ratio(loss_base, config, ratio)
             if base.empty:
                 continue
-            im_values = sorted(base["IM_g"].astype(float).unique())
+            x_column, x_values, x_labels = _loss_x_values(base)
             systems = _configured_systems(config, base["system"])
             if not systems:
                 continue
             file_suffix = _scenario_suffix(ratio, _scenario_count(config, ratios))
             fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
-            x = np.arange(len(im_values), dtype=float)
+            x = np.arange(len(x_values), dtype=float)
             width, offsets = _grouped_bar_layout(len(systems))
-            summary = base.groupby(["system", "IM_g"], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
+            summary = base.groupby(["system", x_column], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
             for offset, system in zip(offsets, systems):
-                system_summary = summary[summary["system"] == system].set_index("IM_g")
+                system_summary = summary[summary["system"] == system].set_index(x_column)
                 positions = x + offset
-                bottom = np.zeros(len(im_values), dtype=float)
+                bottom = np.zeros(len(x_values), dtype=float)
                 for column, _, color, hatch in LOSS_STACK_COLUMNS:
-                    values = np.array([float(system_summary.loc[im, column]) if im in system_summary.index else 0.0 for im in im_values]) / 1000.0
+                    values = np.array([float(system_summary.loc[value, column]) if value in system_summary.index else 0.0 for value in x_values]) / 1000.0
                     ax.bar(
                         positions,
                         values,
@@ -2115,29 +2294,24 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
                 for _, label, color, hatch in LOSS_STACK_COLUMNS
             ]
             ax.set_xticks(x)
-            ax.set_xticklabels(
-                [f"{im:.2f}".rstrip("0").rstrip(".") for im in im_values],
-                rotation=45,
-                ha="right",
-                rotation_mode="anchor",
-            )
-            ax.set_xlabel(r"$S_a(T_1)$ (g)")
+            ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
+            ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
             ax.set_ylabel("Mean repair cost (kUSD)")
             ax.set_title(_irreparable_ratio_label(ratio))
-            _add_return_period_lines(ax, im_values, config)
+            _add_return_period_lines(ax, x_values, config, x_column=x_column)
             fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
-            _, probability_handles = _add_probability_cdf_curves(fig, ax, config, base, systems, im_values, out)
             note_handles = []
             if systems:
                 order_text = ", ".join(_short_system_label(system) for system in systems)
                 note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-            _external_legend(ax, component_handles + probability_handles + note_handles)
+            _external_legend(ax, component_handles + note_handles)
             _save(fig, out / f"14_mean_repair_cost{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
-            _plot_mean_repair_time(config, base, systems, im_values, out, file_suffix, ratio)
-            _plot_repair_cdf_by_system(config, base, systems, im_values, out, file_suffix, ratio)
-            _plot_recovery_fraction_by_system(config, base, systems, im_values, out, file_suffix, ratio)
-            _plot_story_loss_breakdown_by_system(config, systems, im_values, out, file_suffix, ratio)
-            _plot_component_loss_contributions(config, systems, im_values, out, file_suffix, ratio)
+            _plot_collapse_irreparable_probability(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
+            _plot_mean_repair_time(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
+            _plot_repair_cdf_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
+            _plot_recovery_fraction_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
+            _plot_story_loss_breakdown_by_system(config, systems, x_values, x_column, out, file_suffix, ratio)
+            _plot_component_loss_contributions(config, systems, x_values, x_column, out, file_suffix, ratio)
 
     if not resilience.empty:
         resilience_base = resilience[resilience["angle_cost_factor"] == 1.0]
@@ -2149,19 +2323,25 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             base = _filter_irreparable_ratio(resilience_base, config, ratio)
             if base.empty:
                 continue
+            x_column, x_values, x_labels = _loss_x_values(base)
             fig, ax = _subplots()
+            x_positions = np.arange(len(x_values), dtype=float)
             for system in _configured_systems(config, base["system"]):
-                group = base[base["system"].astype(str) == system]
-                group = group.sort_values("IM_g")
+                group = base[base["system"].astype(str) == system].copy()
+                group = group.groupby(x_column, as_index=False)["resilience_index_365d"].mean()
+                group = group.set_index(x_column)
+                values = [float(group.loc[value, "resilience_index_365d"]) if value in group.index else np.nan for value in x_values]
                 ax.plot(
-                    group["IM_g"],
-                    group["resilience_index_365d"],
+                    x_positions,
+                    values,
                     marker=_system_marker(system),
                     linestyle=_system_line_style(system),
                     color=_system_color(system),
                     label=_system_label(system),
                 )
-            ax.set_xlabel(r"$S_a(T_1)$ (g)")
+            ax.set_xticks(x_positions)
+            ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
+            ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
             ax.set_ylabel("Resilience index")
             ax.set_title(_irreparable_ratio_label(ratio))
             ax.set_ylim(0.0, 1.02)
@@ -2200,9 +2380,12 @@ def _plot_risk_exceedance(
         positive = group[group["annual_frequency"].astype(float) > 0.0]
         if positive.empty:
             continue
+        x_raw = positive[threshold_column].astype(float).to_numpy() / float(threshold_scale)
+        y_raw = positive["annual_frequency"].astype(float).to_numpy()
+        x_plot, y_plot = _smooth_exceedance_curve(x_raw, y_raw)
         ax.plot(
-            positive[threshold_column].astype(float) / threshold_scale,
-            positive["annual_frequency"].astype(float),
+            x_plot,
+            y_plot,
             color=_system_color(system),
             linewidth=1.25,
             linestyle=_system_line_style(system),
@@ -2215,6 +2398,36 @@ def _plot_risk_exceedance(
     _format_annual_frequency_axis(ax, config)
     ax.legend(loc="best")
     _save(fig, output_path)
+
+
+def _smooth_exceedance_curve(x_values: np.ndarray, annual_frequency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """对风险超越曲线执行单调平滑重采样。
+
+    风险结果文件仍保留离散阈值点；这里只在绘图时把年超越频率强制为随阈值增大而不增，
+    并在 ``log(lambda)`` 空间插值到更密的横轴点，使论文图更接近连续风险曲线。
+    """
+
+    x = np.asarray(x_values, dtype=float)
+    y = np.asarray(annual_frequency, dtype=float)
+    mask = np.isfinite(x) & np.isfinite(y) & (y > 0.0)
+    x = x[mask]
+    y = y[mask]
+    if x.size <= 2:
+        return x, y
+    order = np.argsort(x)
+    x = x[order]
+    y = y[order]
+    grouped = pd.DataFrame({"x": x, "y": y}).groupby("x", as_index=False)["y"].max()
+    x = grouped["x"].to_numpy(dtype=float)
+    y = grouped["y"].to_numpy(dtype=float)
+    if x.size <= 2 or np.isclose(float(x.min()), float(x.max())):
+        return x, y
+    # 对升序阈值，年超越频率应单调不增；从右向左累积最大值可消除离散噪声造成的反向小波动。
+    y = np.maximum.accumulate(y[::-1])[::-1]
+    x_dense = np.linspace(float(x.min()), float(x.max()), 240)
+    y_dense = np.exp(np.interp(x_dense, x, np.log(np.maximum(y, 1.0e-16))))
+    y_dense = np.maximum.accumulate(y_dense[::-1])[::-1]
+    return x_dense, y_dense
 
 
 def plot_risk(config: StudyConfig, out: Path) -> None:

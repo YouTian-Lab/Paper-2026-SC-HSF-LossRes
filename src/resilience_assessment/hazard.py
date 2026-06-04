@@ -56,22 +56,27 @@ def _system_periods(config: StudyConfig) -> pd.DataFrame:
     return periods.loc[:, ["system", "T1_s"]]
 
 
-def _fit_system_curve(anchors: pd.DataFrame) -> tuple[pd.DataFrame, float, float]:
+def _fit_system_params(anchors: pd.DataFrame) -> tuple[float, float]:
     """对单个体系的三水准锚点进行 log-log 危险性曲线拟合。"""
 
     x = np.log(anchors["sa_g"].to_numpy(dtype=float))
     y = np.log(anchors["annual_frequency"].to_numpy(dtype=float))
     slope, intercept = np.polyfit(x, y, deg=1)
-    sa_min = max(0.005, float(anchors["sa_g"].min()) * 0.5)
-    sa_max = max(sa_min * 1.1, float(anchors["sa_g"].max()) * 2.0)
-    grid = np.geomspace(sa_min, sa_max, 120)
-    curve = pd.DataFrame(
-        {
-            "sa_g": grid,
-            "annual_frequency": np.exp(intercept + slope * np.log(grid)),
-        }
-    )
-    return curve, float(intercept), float(slope)
+    return float(intercept), float(slope)
+
+
+def _sa_from_frequency(annual_frequency: np.ndarray, intercept: float, slope: float) -> np.ndarray:
+    """由拟合的 log-log 危险性曲线反算给定年超越频率对应的 Sa。"""
+
+    lam = np.maximum(np.asarray(annual_frequency, dtype=float), 1.0e-16)
+    return np.exp((np.log(lam) - float(intercept)) / float(slope))
+
+
+def _frequency_from_sa(sa_g: np.ndarray | float, intercept: float, slope: float) -> np.ndarray:
+    """由拟合的 log-log 危险性曲线计算给定 Sa 对应的年超越频率。"""
+
+    sa = np.maximum(np.asarray(sa_g, dtype=float), 1.0e-16)
+    return np.exp(float(intercept) + float(slope) * np.log(sa))
 
 
 def build_hazard_curve(config: StudyConfig, period_ref_s: float | None = None) -> HazardCurve:
@@ -121,11 +126,24 @@ def build_hazard_curve(config: StudyConfig, period_ref_s: float | None = None) -
             )
 
     anchors = pd.DataFrame(anchor_rows)
+    max_sa_g = float(config.loss_intensity_grid.max_sa_g)
     curve_frames: list[pd.DataFrame] = []
     fit_rows: list[dict[str, float | str]] = []
     for system, group in anchors.groupby("system", sort=False):
-        curve, intercept, slope = _fit_system_curve(group.sort_values("sa_g"))
-        curve.insert(0, "system", system)
+        intercept, slope = _fit_system_params(group.sort_values("sa_g"))
+        # 危险性曲线用于绘图和积分展示，采用连续 Sa 网格；损失分析的离散 λ 网格在 loss.py 中生成。
+        sa_min = max(0.005, float(group["sa_g"].min()) * 0.5)
+        sa_max = max(max_sa_g, sa_min * 1.1)
+        sa_grid = np.geomspace(sa_min, sa_max, 160)
+        annual_frequency = _frequency_from_sa(sa_grid, intercept, slope)
+        curve = pd.DataFrame(
+            {
+                "system": system,
+                "sa_g": sa_grid,
+                "annual_frequency": annual_frequency,
+                "return_period_year": 1.0 / annual_frequency,
+            }
+        )
         curve_frames.append(curve)
         fit_rows.append({"system": system, "intercept": intercept, "slope": slope})
 
