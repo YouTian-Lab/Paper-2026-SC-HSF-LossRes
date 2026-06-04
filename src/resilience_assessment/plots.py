@@ -23,6 +23,7 @@ from scipy.stats import norm
 
 from .components import mrf_imk_direct_rotation_limit_state_summary
 from .config import StudyConfig
+from .hazus import hazus_replacement_parameters
 from .ida import (
     _ida_analysis_delta_t_signature,
     _rotation_edp_types_for_system,
@@ -1833,7 +1834,7 @@ def _plot_recovery_fraction_by_system(
     required = {"system", "IM_g", "recovery_time_days"}
     if base.empty or not required.issubset(base.columns):
         return
-    horizon_days = int(max(365.0, float(config.building.replacement_time_days)))
+    horizon_days = int(max(365.0, hazus_replacement_parameters(config).replacement_time_days))
     days = np.linspace(0.0, float(horizon_days), 241)
     line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
     order = {"mrf": 26, "angle_mrf": 27, "model_SC_angle_mrf": 28}

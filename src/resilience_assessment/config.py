@@ -39,8 +39,9 @@ class BuildingConfig:
 
     occupancy: str
     story_area_m2: float
-    replacement_cost_usd: float
-    replacement_time_days: float
+    hazus_structural_type: str
+    hazus_design_level: str
+    hazus_replacement_time_source: str
 
     @property
     def floor_area_m2(self) -> float:
@@ -297,7 +298,15 @@ def load_config(path: Path) -> StudyConfig:
         hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
         hazard_code=hazard_code,
         loss_intensity_grid=loss_intensity_grid,
-        building=BuildingConfig(**raw["building"]),
+        building=BuildingConfig(
+            occupancy=str(raw["building"].get("occupancy", "RES3")),
+            story_area_m2=float(raw["building"].get("story_area_m2", 432.0)),
+            hazus_structural_type=str(raw["building"].get("hazus_structural_type", "S1")),
+            hazus_design_level=str(raw["building"].get("hazus_design_level", "high-code")),
+            hazus_replacement_time_source=str(
+                raw["building"].get("hazus_replacement_time_source", "recovery_complete")
+            ),
+        ),
         components=components,
         custom_angle=custom_angle,
         loss=loss_config,

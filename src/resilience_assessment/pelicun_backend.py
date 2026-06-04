@@ -20,6 +20,7 @@ from .components import (
     validate_standard_component_ids,
 )
 from .config import StudyConfig
+from .hazus import hazus_replacement_parameters
 from .utils import project_root
 
 IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
@@ -183,6 +184,7 @@ def _run_pelicun_group(
 ) -> pd.DataFrame:
     """运行一个 system-IM-factor 分组的 pelicun 损失计算。"""
 
+    replacement = hazus_replacement_parameters(config)
     output_dir.mkdir(parents=True, exist_ok=True)
     demand_path = output_dir / "demands.csv"
     component_path = output_dir / "CMP_QNT.csv"
@@ -237,13 +239,13 @@ def _run_pelicun_group(
         damage_process_approach="FEMA P-58",
         replacement_cost_parameters={
             "Unit": "USD_2011",
-            "Median": config.building.replacement_cost_usd,
+            "Median": replacement.replacement_cost_usd,
             "Distribution": "normal",
             "Theta_1": 0.30,
         },
         replacement_time_parameters={
             "Unit": "worker_day",
-            "Median": config.building.replacement_time_days,
+            "Median": replacement.replacement_time_days,
             "Distribution": "lognormal",
             "Theta_1": 0.40,
         },
@@ -257,7 +259,7 @@ def _run_pelicun_group(
     for sample_index in range(len(aggregate)):
         cost = float(repair_cost.iloc[sample_index])
         time_parallel = float(repair_time.iloc[sample_index])
-        recovery_time = min(config.building.replacement_time_days, time_parallel * 1.35)
+        recovery_time = min(replacement.replacement_time_days, time_parallel * 1.35)
         rows.append(
             {
                 "system": system,
@@ -272,7 +274,7 @@ def _run_pelicun_group(
                 "repair_time_days": time_parallel,
                 "repair_time_sequential_days": float(repair_time_sequential.iloc[sample_index]),
                 "recovery_time_days": recovery_time,
-                "loss_ratio": min(1.0, cost / config.building.replacement_cost_usd),
+                "loss_ratio": min(1.0, cost / replacement.replacement_cost_usd),
                 "source_record_count": len(group),
                 "loss_backend": "pelicun",
             }
@@ -295,6 +297,7 @@ def _replacement_samples(
     if sample_size <= 0 or replacement_rows.empty:
         return pd.DataFrame()
 
+    replacement = hazus_replacement_parameters(config)
     rows = []
     for sample_index in range(sample_size):
         source = replacement_rows.iloc[sample_index % len(replacement_rows)]
@@ -309,10 +312,10 @@ def _replacement_samples(
                 IRREPARABLE_RATIO_COLUMN: irreparable_residual_drift_ratio,
                 "collapse": collapse,
                 "irreparable": irreparable,
-                "repair_cost_total_usd": config.building.replacement_cost_usd,
-                "repair_time_days": config.building.replacement_time_days,
-                "repair_time_sequential_days": config.building.replacement_time_days,
-                "recovery_time_days": config.building.replacement_time_days,
+                "repair_cost_total_usd": replacement.replacement_cost_usd,
+                "repair_time_days": replacement.replacement_time_days,
+                "repair_time_sequential_days": replacement.replacement_time_days,
+                "recovery_time_days": replacement.replacement_time_days,
                 "loss_ratio": 1.0,
                 "source_record_count": len(replacement_rows),
                 "loss_backend": "replacement",

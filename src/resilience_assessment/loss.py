@@ -34,6 +34,7 @@ from .components import (
     validate_standard_component_ids,
 )
 from .config import StudyConfig
+from .hazus import hazus_replacement_parameters
 from .utils import installed_package_version, project_root
 
 M2_TO_FT2 = 10.7639104167
@@ -241,7 +242,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_cost_time_irrep_imk_direct_ds_avg_node_v11"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_cost_time_irrep_imk_direct_ds_avg_node_hazus_repl_v12"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -291,8 +292,10 @@ def _loss_config_signature(config: StudyConfig) -> str:
         "building": {
             "occupancy": config.building.occupancy,
             "story_area_m2": config.building.story_area_m2,
-            "replacement_cost_usd": config.building.replacement_cost_usd,
-            "replacement_time_days": config.building.replacement_time_days,
+            "hazus_structural_type": config.building.hazus_structural_type,
+            "hazus_design_level": config.building.hazus_design_level,
+            "hazus_replacement_time_source": config.building.hazus_replacement_time_source,
+            "hazus_replacement": hazus_replacement_parameters(config).__dict__,
         },
         "loss": {
             "result_schema_version": loss_result_schema_version(config),
@@ -1149,6 +1152,7 @@ def _aggregate_to_loss_rows(
 ) -> pd.DataFrame:
     """把 MDOFModel 的 pelicun 聚合损失样本转换为项目统一损失表。"""
 
+    replacement = hazus_replacement_parameters(config)
     cost_col = _find_loss_column(aggregate, "Cost")
     time_col = _find_loss_column(aggregate, "Time")
     time_parallel_col = next(
@@ -1229,7 +1233,7 @@ def _aggregate_to_loss_rows(
     for sample_index, (cost, parallel_time, sequential_time) in enumerate(
         zip(total_cost, total_parallel_time, total_sequential_time)
     ):
-        recovery_time = min(config.building.replacement_time_days, float(parallel_time) * 1.35)
+        recovery_time = min(replacement.replacement_time_days, float(parallel_time) * 1.35)
         rows.append(
             {
                 "system": system,
@@ -1256,7 +1260,7 @@ def _aggregate_to_loss_rows(
                 "replacement_time_collapse_days": float(replacement_collapse_time[sample_index]),
                 "replacement_time_irreparable_days": float(replacement_irreparable_time[sample_index]),
                 "recovery_time_days": recovery_time,
-                "loss_ratio": min(1.0, float(cost) / config.building.replacement_cost_usd),
+                "loss_ratio": min(1.0, float(cost) / replacement.replacement_cost_usd),
                 "source_record_count": int(source_record_count),
                 "loss_backend": "MDOFModel.PelicunLossAssessment",
             }
@@ -1279,6 +1283,7 @@ def _replacement_loss_rows(
 ) -> pd.DataFrame:
     """当某一强度层全部倒塌或无可用 EDP 时，生成替换状态损失样本。"""
 
+    replacement = hazus_replacement_parameters(config)
     rows = []
     for sample_index in range(sample_count):
         rows.append(
@@ -1295,18 +1300,18 @@ def _replacement_loss_rows(
                 IRREPARABLE_RATIO_COLUMN: float(irreparable_residual_drift_ratio),
                 "collapse": True,
                 "irreparable": True,
-                "repair_cost_total_usd": config.building.replacement_cost_usd,
+                "repair_cost_total_usd": replacement.replacement_cost_usd,
                 "repair_cost_structural_usd": 0.0,
                 "repair_cost_nonstructural_usd": 0.0,
-                "replacement_cost_collapse_usd": config.building.replacement_cost_usd,
+                "replacement_cost_collapse_usd": replacement.replacement_cost_usd,
                 "replacement_cost_irreparable_usd": 0.0,
-                "repair_time_days": config.building.replacement_time_days,
-                "repair_time_sequential_days": config.building.replacement_time_days,
+                "repair_time_days": replacement.replacement_time_days,
+                "repair_time_sequential_days": replacement.replacement_time_days,
                 "repair_time_structural_days": 0.0,
                 "repair_time_nonstructural_days": 0.0,
-                "replacement_time_collapse_days": config.building.replacement_time_days,
+                "replacement_time_collapse_days": replacement.replacement_time_days,
                 "replacement_time_irreparable_days": 0.0,
-                "recovery_time_days": config.building.replacement_time_days,
+                "recovery_time_days": replacement.replacement_time_days,
                 "loss_ratio": 1.0,
                 "source_record_count": int(source_record_count),
                 "loss_backend": "replacement",
@@ -1347,6 +1352,7 @@ def _run_system_loss(
             raise ValueError(f"{system} 损失评估需要 IDA 结果中的 {required} 双向转角 EDP；请先重新运行 IDA 阶段。")
 
     struct_cmp = _structural_cmp_for_mdof(config, system)
+    replacement = hazus_replacement_parameters(config)
     frames: list[pd.DataFrame] = []
 
     assessments: dict[float, ProjectPelicunLossAssessment] = {}
@@ -1409,8 +1415,8 @@ def _run_system_loss(
                 ImLevel=float(im_value),
                 StructuralCmp=struct_cmp,
                 CustomComponents=custom_components,
-                ReplacementCost=config.building.replacement_cost_usd,
-                ReplacementTime=config.building.replacement_time_days,
+                ReplacementCost=replacement.replacement_cost_usd,
+                ReplacementTime=replacement.replacement_time_days,
                 CollapseMedian=collapse_median,
                 CollapseLogStd=collapse_logstd,
                 OutputDir=str(output_dir),

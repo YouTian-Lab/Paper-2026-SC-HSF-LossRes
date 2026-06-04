@@ -66,8 +66,9 @@
   "building": {
     "occupancy": "RES3",
     "story_area_m2": 432.0,
-    "replacement_cost_usd": 5000000.0,
-    "replacement_time_days": 2000.0
+    "hazus_structural_type": "S1",
+    "hazus_design_level": "high-code",
+    "hazus_replacement_time_source": "recovery_complete"
   },
   "components": {
     "directions": [
