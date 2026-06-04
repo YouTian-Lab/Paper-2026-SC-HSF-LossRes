@@ -17,6 +17,7 @@ from MDOFModel.loss.PelicunLossAssessment import PelicunLossAssessment
 from pelicun.assessment import DLCalculationAssessment
 
 from .config import StudyConfig
+from .models.opensees_imk_common import beam_imk_damage_rotation_limit_states
 from .utils import project_root
 
 
@@ -183,6 +184,64 @@ def mrf_imk_rotation_limit_state_summary(config: StudyConfig, *, require_calibra
     by_edp = mrf_imk_rotation_limit_states_by_edp(config, require_calibrated=require_calibrated)
     matrix = pd.DataFrame(by_edp).T.to_numpy(dtype=float)
     return tuple(float(pd.Series(matrix[:, index]).median()) for index in range(matrix.shape[1]))
+
+
+def mrf_imk_direct_rotation_limit_states_by_edp(config: StudyConfig) -> dict[str, tuple[float, ...]]:
+    """按 IMK 骨架参数直接返回普通 MRF 物理节点转角损伤阈值。
+
+    DS1--DS3 分别取 ``theta_y``、``theta_y + 0.5 theta_p`` 和
+    ``theta_y + theta_p``。这里的 ``theta_y`` 由 ``|My| / Ke`` 得到，
+    ``theta_p`` 取 IMK 参数中的预峰值塑性转角；正负向分别计算后取较小值。
+    内部物理节点由左右相邻梁端共同代表，因此逐楼层取相邻梁端阈值的平均值，
+    再对 1--6 层取中位数作为该物理节点的 pelicun fragility 中值。
+    """
+
+    base_edp_limit_states: dict[str, list[tuple[float, float, float]]] = {
+        edp_type: [] for edp_type in mrf_imk_rotation_edp_types(config)
+    }
+    for story in range(1, config.num_stories + 1):
+        for bay in range(1, int(config.components.bay_count_per_frame) + 1):
+            thresholds = beam_imk_damage_rotation_limit_states(story, bay)
+            base_edp_limit_states[f"PRA{2 * bay - 1}"].append(thresholds)
+            base_edp_limit_states[f"PRA{2 * bay}"].append(thresholds)
+
+    grouped: dict[str, tuple[float, ...]] = {}
+    for edp_type, base_edp_types, _, _ in mrf_imk_node_edp_groups(config):
+        story_values: list[tuple[float, float, float]] = []
+        for story_index in range(config.num_stories):
+            candidates = [base_edp_limit_states[base_edp][story_index] for base_edp in base_edp_types]
+            story_values.append(
+                tuple(float(pd.Series([values[ds_index] for values in candidates]).mean()) for ds_index in range(3))
+            )
+        matrix = pd.DataFrame(story_values).to_numpy(dtype=float)
+        grouped[edp_type] = tuple(float(pd.Series(matrix[:, index]).median()) for index in range(3))
+    return grouped
+
+
+def mrf_imk_direct_rotation_limit_state_summary(config: StudyConfig) -> tuple[float, ...]:
+    """返回普通 MRF IMK 直接转角阈值的全节点中位数，用于绘图参考线。"""
+
+    by_edp = mrf_imk_direct_rotation_limit_states_by_edp(config)
+    matrix = pd.DataFrame(by_edp).T.to_numpy(dtype=float)
+    return tuple(float(pd.Series(matrix[:, index]).median()) for index in range(matrix.shape[1]))
+
+
+def mrf_imk_rotation_limit_states_by_edp(config: StudyConfig, *, require_calibrated: bool = False) -> dict[str, tuple[float, ...]]:
+    """兼容旧接口，返回由 IMK 骨架曲线直接计算的普通 MRF 节点阈值。
+
+    旧版本曾在这里读取静力推覆标定文件；当前参数 ``require_calibrated`` 仅为兼容
+    历史调用保留，不再触发文件读取。
+    """
+
+    del require_calibrated
+    return mrf_imk_direct_rotation_limit_states_by_edp(config)
+
+
+def mrf_imk_rotation_limit_state_summary(config: StudyConfig, *, require_calibrated: bool = False) -> tuple[float, ...]:
+    """兼容旧接口，返回 IMK 直接阈值的全节点中位数。"""
+
+    del require_calibrated
+    return mrf_imk_direct_rotation_limit_state_summary(config)
 
 
 @dataclass(frozen=True)
@@ -570,7 +629,7 @@ def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
     comments: list[str] = []
     frag_theta_0: list[tuple[float, ...]] = []
     frag_theta_1: list[tuple[float, ...]] = []
-    calibrated_limit_states = mrf_imk_rotation_limit_states_by_edp(config, require_calibrated=True)
+    direct_limit_states = mrf_imk_direct_rotation_limit_states_by_edp(config)
     zero_consequence = tuple(0.0 for _ in MRF_IMK_SOURCE_PID_LIMIT_STATES)
     source_by_edp = {
         edp_type: source_id
@@ -588,8 +647,8 @@ def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
             units.append(component.units)
             source_ids.append(source_id)
             comments.append(component.comment)
-            frag_theta_0.append(calibrated_limit_states[component.edp_type])
-            frag_theta_1.append(tuple(MRF_IMK_ROTATION_BETA for _ in calibrated_limit_states[component.edp_type]))
+            frag_theta_0.append(direct_limit_states[component.edp_type])
+            frag_theta_1.append(tuple(MRF_IMK_ROTATION_BETA for _ in direct_limit_states[component.edp_type]))
 
     frame = PelicunLossAssessment.make_custom_cmp(
         cmp_id_list=cmp_ids,

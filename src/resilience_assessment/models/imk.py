@@ -276,6 +276,37 @@ def generate_steel_w_imk_parameters(
     }
 
 
+def imk_damage_rotation_limit_states(imk_params: dict[str, float]) -> tuple[float, float, float]:
+    """根据 IMK 骨架曲线参数计算梁端节点的三个转角损伤阈值。
+
+    本函数用于普通 MRF 的 IMK 梁端节点损失构件。阈值不再由静力推覆把
+    FEMA 层间位移角阈值映射得到，而是直接基于 IMK 铰的屈服和预峰值塑性
+    转角定义：
+
+    - DS1：首次屈服，等于 ``theta_y = |My| / Ke``；
+    - DS2：明显塑性发展，等于 ``theta_y + 0.5 theta_p``；
+    - DS3：接近峰值/帽盖点，等于 ``theta_y + theta_p``。
+
+    正负向参数可能略有差异，因此这里分别计算正负向阈值后取较小绝对值，
+    作为保守的无方向峰值转角阈值。
+    """
+
+    stiffness = abs(float(imk_params["Ke"]))
+    if stiffness <= 0.0:
+        raise ValueError("IMK 初始转动刚度 Ke 必须为正值。")
+
+    def _one_direction(yield_key: str, plastic_key: str) -> tuple[float, float, float]:
+        """返回单一加载方向下的 DS1--DS3 转角阈值。"""
+
+        theta_y = abs(float(imk_params[yield_key])) / stiffness
+        theta_p = abs(float(imk_params[plastic_key]))
+        return theta_y, theta_y + 0.5 * theta_p, theta_y + theta_p
+
+    positive = _one_direction("Fy_pos", "dp_pos")
+    negative = _one_direction("Fy_neg", "dp_neg")
+    return tuple(min(positive[index], negative[index]) for index in range(3))
+
+
 def build_imk_zero_length_hinge(
     *,
     mat_tag: int,

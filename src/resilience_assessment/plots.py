@@ -21,7 +21,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
 
-from .components import mrf_imk_rotation_limit_state_summary
+from .components import mrf_imk_direct_rotation_limit_state_summary
 from .config import StudyConfig
 from .ida import (
     _ida_analysis_delta_t_signature,
@@ -1016,7 +1016,7 @@ def _rotation_limit_state_values(config: StudyConfig, system: str) -> list[float
     """?"""
 
     if system == "mrf" and config.model_variant == "imk":
-        return [float(value) for value in mrf_imk_rotation_limit_state_summary(config)]
+        return [float(value) for value in mrf_imk_direct_rotation_limit_state_summary(config)]
     return _angle_limit_state_values(config)
 
 
@@ -1192,7 +1192,7 @@ def _plot_rotation_boxplot_panels(
     legend_handles: list[Line2D] = []
     cols = int(round(len(axes) / max(int(np.ceil(len(axes) / 4)), 1))) if len(axes) > 4 else min(len(axes), 2)
     for panel_index, (ax, (panel_title, column)) in enumerate(zip(axes, panels)):
-        # ?        _draw_rotation_boxes(ax, grouped, column, im_values, color)
+        _draw_rotation_boxes(ax, grouped, column, im_values, color)
         legend_handles = _draw_angle_limit_state_lines(ax, limit_states)
         show_xticks = len(panels) <= 4 or panel_index >= len(axes) - max(cols, 1)
         _format_rotation_boxplot_axis(ax, im_values, panel_title, show_xticks=show_xticks)

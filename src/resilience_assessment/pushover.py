@@ -808,6 +808,5 @@ def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:
     result_path = root / "results" / "cyclic_pushover_results.csv"
     result_path.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(result_path, index=False)
-    run_mrf_imk_rotation_threshold_calibration(config)
     plot_cyclic_pushover_curve(result, out)
     return result

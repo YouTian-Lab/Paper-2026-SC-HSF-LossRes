@@ -26,7 +26,7 @@ from .components import (
     mrf_imk_node_components_for_mdof,
     mrf_imk_node_edp_groups,
     mrf_imk_node_edp_types,
-    mrf_imk_rotation_limit_states_by_edp,
+    mrf_imk_direct_rotation_limit_states_by_edp,
     sc_angle_component_ids,
     sc_angle_components_for_mdof,
     sc_angle_rotation_edp_types,
@@ -241,7 +241,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_cost_time_irrep_v9"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_cost_time_irrep_imk_direct_ds_avg_node_v11"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -331,7 +331,9 @@ def _loss_config_signature(config: StudyConfig) -> str:
         },
     "mrf_imk_rotation_nodes": {
             "component_id": MRF_IMK_NODE_COMPONENT_ID,
-            "limit_states_by_edp": mrf_imk_rotation_limit_states_by_edp(config, require_calibrated=config.loss.use_mrf_imk_rotation_components),
+            "limit_states_by_edp": mrf_imk_direct_rotation_limit_states_by_edp(config),
+            "limit_state_definition": "DS1=theta_y; DS2=theta_y+0.5theta_p; DS3=theta_y+theta_p",
+            "internal_node_combination": "average_adjacent_beam_end_rotations",
             "node_groups": [
                 {
                     "edp_type": edp_type,
@@ -387,13 +389,18 @@ def _array_to_mdof_text(values: np.ndarray) -> str:
 def _combine_rotation_arrays(values: list[object], expected_size: int) -> np.ndarray:
     """对同一物理节点相邻梁端的转角数组逐层取最大绝对值。"""
 
+    # 当前口径：内部物理节点由相邻两个梁端共同代表，EDP 逐层取峰值绝对转角的平均值。
     combined = np.zeros(expected_size, dtype=float)
+    counts = np.zeros(expected_size, dtype=float)
     for value in values:
         array = np.abs(_parse_mdof_array(value))
         if array.size == 0:
             continue
         size = min(expected_size, array.size)
-        combined[:size] = np.maximum(combined[:size], array[:size])
+        combined[:size] += array[:size]
+        counts[:size] += 1.0
+    valid = counts > 0.0
+    combined[valid] = combined[valid] / counts[valid]
     return combined
 
 

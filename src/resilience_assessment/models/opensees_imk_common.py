@@ -12,7 +12,7 @@ from functools import lru_cache
 
 import openseespy.opensees as ops
 
-from .imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters
+from .imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters, imk_damage_rotation_limit_states
 from .opensees_common import (
     BEAM_TRANSF_TAG,
     ES,
@@ -76,6 +76,17 @@ def _beam_imk_params(story: int, bay: int) -> dict[str, float]:
     """返回普通钢梁端节点 IMK 参数副本。"""
 
     return dict(_cached_beam_imk_params(story, bay))
+
+
+def beam_imk_damage_rotation_limit_states(story: int, bay: int) -> tuple[float, float, float]:
+    """返回指定楼层、跨号的普通 MRF IMK 梁端节点转角损伤阈值。
+
+    阈值由梁端 IMK 骨架参数直接计算，供损失评估中的
+    ``CUSTOM.MRF_IMK_NODE`` 自定义构件使用。左右梁端共用同一跨梁的 IMK
+    参数，因此同一 ``story-bay`` 的左右端阈值相同。
+    """
+
+    return imk_damage_rotation_limit_states(_beam_imk_params(story, bay))
 
 
 def _create_elastic_beam(ele_tag: int, node_i: int, node_j: int, story: int) -> None:
