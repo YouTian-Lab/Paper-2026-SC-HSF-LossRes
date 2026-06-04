@@ -1,7 +1,5 @@
-"""生成论文图件的绘图模块。
-
-代码注释和接口说明使用中文，最终图件中的坐标轴、图例和标题保持英文。
-"""
+﻿"""?
+?"""
 
 from __future__ import annotations
 
@@ -186,84 +184,69 @@ ZH_FONT_FAMILIES = ["SimSun", "STSong", "Microsoft YaHei", "Times New Roman", "D
 ZH_REQUIRED_FONTS = ("Times New Roman", "SimSun")
 _ZH_FONT_WARNING_EMITTED = False
 ZH_EXACT_TEXT = {
-    "Conventional MRF": "普通钢框架",
-    "Replaceable-angle MRF": "可更换角钢框架",
-    "SC angle": "自复位角钢框架",
-    "MRF": "普通钢框架",
-    "Angle MRF": "可更换角钢框架",
-    "IMK beam hinge": "IMK梁端铰",
-    "Replaceable-angle hinge": "可更换角钢节点",
-    "SC complete node": "完整自复位节点",
-    "Roof response": "屋顶响应",
-    "First-story response": "首层响应",
-    "Roof displacement (mm)": "屋顶位移 (mm)",
-    "Base shear (kN)": "基底剪力 (kN)",
-    "First-story drift ratio (%)": "首层层间位移角 (%)",
-    "First-story shear (kN)": "首层剪力 (kN)",
-    "Rotation (rad)": "转角 (rad)",
-    "Moment (kN-m)": "弯矩 (kN-m)",
-    "Peak rotation (rad)": "峰值转角 (rad)",
-    "Peak interstory drift ratio (%)": "峰值层间位移角 (%)",
-    "Residual drift ratio (%)": "残余层间位移角 (%)",
-    "Roof displacement (m)": "屋顶位移 (m)",
-    "Story": "楼层",
-    "Component": "构件",
-    "Probability": "概率",
-    "Cumulative probability": "累计概率",
-    "Annual frequency of exceedance": "年超越频率",
-    "Mean repair cost (kUSD)": "平均修复费用 (kUSD)",
-    "Mean sequential repair time (days)": "平均顺序修复时间 (days)",
-    "Mean annual loss (kUSD)": "平均年损失 (kUSD)",
-    "Repair cost threshold (kUSD)": "修复费用阈值 (kUSD)",
-    "Repair time threshold (days)": "修复时间阈值 (days)",
-    "Post-earthquake time (days)": "震后时间 (days)",
-    "Recovery fraction": "恢复比例",
-    "Resilience index": "韧性指数",
-    "Structural repair": "结构修复",
-    "Nonstructural repair": "非结构修复",
-    "Collapse replacement": "倒塌重建",
-    "Irreparable replacement": "不可修复重建",
-    "Structural components": "结构构件",
-    "Nonstructural components": "非结构构件",
-    "Collapse probability": "倒塌概率",
-    "Irreparable probability": "不可修复概率",
-    "No IDA data": "无IDA数据",
-    "No loss data": "无损失数据",
-    "No repair cost data": "无修复费用数据",
-    "No component data": "无构件数据",
-    "$S_a(T_1)$ (g)": "谱加速度 $S_a(T_1)$ (g)",
+    "Conventional MRF": "Conventional MRF",
+    "Replaceable-angle MRF": "Replaceable-angle MRF",
+    "SC angle": "SC angle",
+    "MRF": "MRF",
+    "Angle MRF": "Angle MRF",
+    "IMK beam hinge": "IMK beam hinge",
+    "Replaceable-angle hinge": "Replaceable-angle hinge",
+    "SC complete node": "SC complete node",
+    "Probability": "Probability",
+    "Cumulative probability": "Cumulative probability",
+    "Annual frequency of exceedance": "Annual frequency of exceedance",
+    "Mean repair cost (kUSD)": "Mean repair cost (kUSD)",
+    "Mean sequential repair time (days)": "Mean sequential repair time (days)",
+    "Mean annual loss (kUSD)": "Mean annual loss (kUSD)",
+    "Mean annual loss contribution (kUSD/year)": "Mean annual loss contribution (kUSD/year)",
+    "Repair cost threshold (kUSD)": "Repair cost threshold (kUSD)",
+    "Repair time threshold (days)": "Repair time threshold (days)",
+    "Post-earthquake time (days)": "Post-earthquake time (days)",
+    "Recovery fraction": "Recovery fraction",
+    "Resilience index": "Resilience index",
+    "Structural repair": "Structural repair",
+    "Nonstructural repair": "Nonstructural repair",
+    "Collapse replacement": "Collapse replacement",
+    "Irreparable replacement": "Irreparable replacement",
+    "Structural components": "Structural components",
+    "Nonstructural components": "Nonstructural components",
+    "Collapse probability": "Collapse probability",
+    "Irreparable probability": "Irreparable probability",
+    "No IDA data": "No IDA data",
+    "No loss data": "No loss data",
+    "No repair cost data": "No repair cost data",
+    "No component data": "No component data",
+    "$S_a(T_1)$ (g)": "$S_a(T_1)$ (g)",
 }
 ZH_REPLACEMENTS = (
-    ("Conventional MRF", "普通钢框架"),
-    ("Replaceable-angle MRF", "可更换角钢框架"),
-    ("SC angle", "自复位角钢框架"),
-    ("Angle MRF", "可更换角钢框架"),
-    ("Structural repair", "结构修复"),
-    ("Nonstructural repair", "非结构修复"),
-    ("Collapse replacement", "倒塌重建"),
-    ("Irreparable replacement", "不可修复重建"),
-    ("Structural components", "结构构件"),
-    ("Nonstructural components", "非结构构件"),
-    ("Collapse probability", "倒塌概率"),
-    ("Irreparable probability", "不可修复概率"),
-    ("story rotation demand", "楼层转角需求"),
-    ("PRA rotation demand", "节点位置转角需求"),
-    ("Mean component repair cost", "平均构件修复费用"),
-    ("Mean repair cost", "平均修复费用"),
-    ("Mean sequential repair time", "平均顺序修复时间"),
-    ("Repair cost", "修复费用"),
-    ("Repair time", "修复时间"),
-    ("Annual loss", "年损失"),
-    ("Target", "目标"),
-    ("target", "目标"),
-    ("analyzed IM", "分析 IM"),
-    ("Bar order:", "柱顺序："),
-    ("Irreparable RIDR limit =", "不可修复残余层间位移角限值 ="),
+    ("Conventional MRF", "Conventional MRF"),
+    ("Replaceable-angle MRF", "Replaceable-angle MRF"),
+    ("SC angle", "SC angle"),
+    ("Angle MRF", "Angle MRF"),
+    ("Structural repair", "Structural repair"),
+    ("Nonstructural repair", "Nonstructural repair"),
+    ("Collapse replacement", "Collapse replacement"),
+    ("Irreparable replacement", "Irreparable replacement"),
+    ("Structural components", "Structural components"),
+    ("Nonstructural components", "Nonstructural components"),
+    ("Collapse probability", "Collapse probability"),
+    ("Irreparable probability", "Irreparable probability"),
+    ("Mean component repair cost", "Mean component repair cost"),
+    ("Mean repair cost", "Mean repair cost"),
+    ("Mean sequential repair time", "Mean sequential repair time"),
+    ("Mean annual loss contribution", "Mean annual loss contribution"),
+    ("Repair cost", "Repair cost"),
+    ("Repair time", "Repair time"),
+    ("Annual loss", "Annual loss"),
+    ("Target", "Target"),
+    ("target", "target"),
+    ("analyzed IM", "analyzed IM"),
+    ("Bar order:", "Bar order:"),
+    ("Irreparable RIDR limit =", "Irreparable RIDR limit ="),
 )
 
-
 def _mix_color(hex_color: str, target: str, fraction: float) -> str:
-    """把基础颜色按指定比例混合到目标颜色，生成允许的浅色或深色变体。"""
+    """?"""
 
     fraction = min(max(float(fraction), 0.0), 1.0)
     color_rgb = np.array([int(hex_color[i : i + 2], 16) for i in (1, 3, 5)], dtype=float)
@@ -273,31 +256,31 @@ def _mix_color(hex_color: str, target: str, fraction: float) -> str:
 
 
 def _lighten(hex_color: str, fraction: float) -> str:
-    """生成向白色混合的浅色变体。"""
+    """Doc."""
 
     return _mix_color(hex_color, "#ffffff", fraction)
 
 
 def _darken(hex_color: str, fraction: float) -> str:
-    """生成向黑色混合的深色变体。"""
+    """Doc."""
 
     return _mix_color(hex_color, "#000000", fraction)
 
 
 def _system_color(system: str) -> str:
-    """返回结构体系对应的主色。"""
+    """?"""
 
     return SYSTEM_COLORS.get(system, BASE_COLORS["green"])
 
 
 def _system_label(system: str) -> str:
-    """返回图例中使用的结构体系英文名称。"""
+    """Doc."""
 
     return SYSTEM_LABELS.get(system, system)
 
 
 def _short_system_label(system: str) -> str:
-    """返回紧凑图例中使用的结构体系英文简称。"""
+    """?"""
 
     return {
         "mrf": "MRF",
@@ -307,19 +290,19 @@ def _short_system_label(system: str) -> str:
 
 
 def _system_line_style(system: str) -> str:
-    """返回结构体系曲线的线型，便于黑白打印时仍能区分。"""
+    """?"""
 
     return SYSTEM_LINE_STYLES.get(system, "-")
 
 
 def _system_marker(system: str) -> str:
-    """返回结构体系曲线的标记符号。"""
+    """?"""
 
     return SYSTEM_MARKERS.get(system, "o")
 
 
 def _style() -> None:
-    """设置统一的论文绘图风格。"""
+    """?"""
 
     plt.rcParams.update(
         {
@@ -375,13 +358,13 @@ def _style() -> None:
 
 
 def _subplots() -> tuple[plt.Figure, plt.Axes]:
-    """按默认论文图尺寸创建单坐标轴图件。"""
+    """Doc."""
 
     return plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
 
 
 def _polish_axes(ax: plt.Axes) -> None:
-    """统一坐标轴线宽、刻度和轻量网格，使图件适合期刊排版。"""
+    """Doc."""
 
     if not ax.get_visible():
         return
@@ -397,7 +380,7 @@ def _polish_axes(ax: plt.Axes) -> None:
 
 
 def _polish_figure(fig: plt.Figure) -> None:
-    """保存前统一润色整张图的所有坐标轴。"""
+    """Doc."""
 
     for ax in fig.axes:
         _polish_axes(ax)
@@ -409,7 +392,7 @@ def _polish_figure(fig: plt.Figure) -> None:
 
 
 def _warn_missing_zh_fonts_once() -> None:
-    """检查中文 SVG 推荐字体是否存在，缺失时只发出一次清晰警告。"""
+    """?SVG ?"""
 
     global _ZH_FONT_WARNING_EMITTED
     if _ZH_FONT_WARNING_EMITTED:
@@ -422,9 +405,7 @@ def _warn_missing_zh_fonts_once() -> None:
             missing.append(family)
     if missing:
         warnings.warn(
-            "中文 SVG 推荐字体未全部找到："
-            + ", ".join(missing)
-            + "；Matplotlib 将使用可用字体回退，正式出图建议在安装宋体和 Times New Roman 的 Windows 环境运行。",
+            "Missing recommended fonts for SVG export: " + ", ".join(missing),
             RuntimeWarning,
             stacklevel=2,
         )
@@ -432,7 +413,7 @@ def _warn_missing_zh_fonts_once() -> None:
 
 
 def _translate_to_zh(text: str) -> str:
-    """把英文绘图文本翻译为中文，并保留公式、单位和损伤状态符号。"""
+    """?"""
 
     if not text:
         return text
@@ -440,17 +421,11 @@ def _translate_to_zh(text: str) -> str:
     translated = ZH_EXACT_TEXT.get(text)
     if translated is not None:
         return translated
-    translated = text
-    translated = re.sub(r"\bStory\s+(\d+)\b", r"第\1层", translated)
-    translated = re.sub(r"\b(\d+)-year\b", r"\1年", translated)
-    translated = translated.replace("$S_a(T_1)$ (g)", "谱加速度 $S_a(T_1)$ (g)")
-    for english, chinese in ZH_REPLACEMENTS:
-        translated = translated.replace(english, chinese)
-    return translated
+    return text
 
 
 def _apply_chinese_text(fig: plt.Figure) -> None:
-    """遍历图中所有文字对象，切换为中文文本和中文 SVG 字体族。"""
+    """ SVG ?"""
 
     for text_obj in fig.findobj(match=Text):
         text_obj.set_text(_translate_to_zh(text_obj.get_text()))
@@ -458,7 +433,7 @@ def _apply_chinese_text(fig: plt.Figure) -> None:
 
 
 def _format_log_tick_plain(value: float, _position: int | None = None) -> str:
-    """把中文 SVG 的对数刻度写成普通文本，避免 mathtext 负号被错误替换。"""
+    """?SVG  mathtext ?"""
 
     if not np.isfinite(value) or value <= 0.0:
         return ""
@@ -470,7 +445,7 @@ def _format_log_tick_plain(value: float, _position: int | None = None) -> str:
 
 
 def _apply_chinese_axis_formatters(fig: plt.Figure) -> None:
-    """为中文 SVG 调整坐标轴格式，避免只在矢量输出中出现的字体兼容问题。"""
+    """Doc."""
 
     plain_log_formatter = FuncFormatter(_format_log_tick_plain)
     for ax in fig.axes:
@@ -483,13 +458,13 @@ def _apply_chinese_axis_formatters(fig: plt.Figure) -> None:
 
 
 def _chinese_svg_path(path: Path) -> Path:
-    """根据英文图路径生成同编号的中文 SVG 路径。"""
+    """Doc."""
 
     return path.with_name(f"{path.stem}_zh.svg")
 
 
 def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_inches: str | None) -> None:
-    """在英文 PDF 之外追加保存可插入 PowerPoint 的中文 SVG 矢量图。"""
+    """?PDF ?PowerPoint ?SVG ?"""
 
     _warn_missing_zh_fonts_once()
     _apply_chinese_text(fig)
@@ -513,27 +488,39 @@ def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_i
 
 
 def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None) -> None:
-    """保存英文 PDF，并追加同名中文 SVG 后关闭 Matplotlib figure。"""
+    """Doc."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     _polish_figure(fig)
     if tight_layout:
         fig.tight_layout(pad=0.45)
-    fig.savefig(path, dpi=JOURNAL_DPI, bbox_inches=bbox_inches or "tight", pad_inches=0.025)
-    _save_chinese_svg(fig, path, tight_layout=tight_layout, bbox_inches=bbox_inches)
-    plt.close(fig)
+    try:
+        fig.savefig(path, dpi=JOURNAL_DPI, bbox_inches=bbox_inches or "tight", pad_inches=0.025)
+        _save_chinese_svg(fig, path, tight_layout=tight_layout, bbox_inches=bbox_inches)
+    except PermissionError:
+        warnings.warn(f"{path}", RuntimeWarning, stacklevel=2)
+    finally:
+        plt.close(fig)
 
 
 def _remove_legacy_generated_figures(out: Path) -> None:
-    """清理旧版未编号图名，避免 figures 目录中混入过期正式图件。"""
+    """ figures ?"""
+
+    def _unlink_if_possible(path: Path) -> None:
+        """"""
+
+        if not path.exists():
+            return
+        try:
+            path.unlink()
+        except PermissionError:
+            warnings.warn(f"{path}", RuntimeWarning, stacklevel=2)
 
     for name in LEGACY_FIGURE_NAMES:
         path = out / name
-        if path.exists():
-            path.unlink()
+        _unlink_if_possible(path)
         zh_path = _chinese_svg_path(path)
-        if zh_path.exists():
-            zh_path.unlink()
+        _unlink_if_possible(zh_path)
     for pattern in (
         "drift_profile_*.pdf",
         "14_drift_profile_*.pdf",
@@ -548,21 +535,20 @@ def _remove_legacy_generated_figures(out: Path) -> None:
         "*_irrep_*.pdf",
     ):
         for path in out.glob(pattern):
-            path.unlink()
+            _unlink_if_possible(path)
             zh_path = _chinese_svg_path(path)
-            if zh_path.exists():
-                zh_path.unlink()
+            _unlink_if_possible(zh_path)
 
 
 def _configured_systems(config: StudyConfig, values: pd.Series | list[str] | set[str]) -> list[str]:
-    """按当前配置顺序返回参与分析和绘图的结构体系，避免旧结果重新混入图件。"""
+    """?"""
 
     available = {str(value) for value in values}
     return [system for system in config.systems if system in available]
 
 
 def _filter_configured_systems(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame:
-    """按当前配置过滤结果表中的结构体系；没有 system 列时原样返回。"""
+    """Doc."""
 
     if frame.empty or "system" not in frame.columns:
         return frame
@@ -570,7 +556,7 @@ def _filter_configured_systems(frame: pd.DataFrame, config: StudyConfig) -> pd.D
 
 
 def _ensure_irreparable_ratio_column(frame: pd.DataFrame, config: StudyConfig) -> pd.DataFrame:
-    """补齐不可修复阈值列，兼容旧结果文件。"""
+    """Doc."""
 
     if frame.empty or IRREPARABLE_RATIO_COLUMN in frame.columns:
         return frame
@@ -580,7 +566,7 @@ def _ensure_irreparable_ratio_column(frame: pd.DataFrame, config: StudyConfig) -
 
 
 def _configured_irreparable_ratios(config: StudyConfig, frame: pd.DataFrame) -> list[float]:
-    """按配置顺序返回当前结果中存在的不可修复残余位移角阈值。"""
+    """?"""
 
     frame = _ensure_irreparable_ratio_column(frame, config)
     if frame.empty or IRREPARABLE_RATIO_COLUMN not in frame.columns:
@@ -597,7 +583,7 @@ def _configured_irreparable_ratios(config: StudyConfig, frame: pd.DataFrame) -> 
 
 
 def _filter_irreparable_ratio(frame: pd.DataFrame, config: StudyConfig, ratio: float) -> pd.DataFrame:
-    """按不可修复残余位移角阈值筛选单个损失情景。"""
+    """?"""
 
     frame = _ensure_irreparable_ratio_column(frame, config)
     if frame.empty or IRREPARABLE_RATIO_COLUMN not in frame.columns:
@@ -606,31 +592,31 @@ def _filter_irreparable_ratio(frame: pd.DataFrame, config: StudyConfig, ratio: f
 
 
 def _safe_ratio_suffix(ratio: float) -> str:
-    """把不可修复阈值转换为文件名中稳定可读的后缀。"""
+    """Doc."""
 
     return f"{float(ratio):.3f}".replace(".", "p")
 
 
 def _scenario_suffix(ratio: float, ratio_count: int) -> str:
-    """生成多阈值绘图使用的文件名后缀。"""
+    """Doc."""
 
     return "" if ratio_count <= 1 else f"_irrep_{_safe_ratio_suffix(ratio)}"
 
 
 def _scenario_count(config: StudyConfig, ratios: list[float]) -> int:
-    """返回文件命名时应考虑的不可修复阈值情景数量。"""
+    """?"""
 
     return max(len(ratios), len(config.loss.irreparable_residual_drift_ratios))
 
 
 def _irreparable_ratio_label(ratio: float) -> str:
-    """生成不可修复阈值图题文字。"""
+    """?"""
 
     return f"Irreparable RIDR limit = {float(ratio) * 100.0:.1f}%"
 
 
 def _prepare_ida_data(ida: pd.DataFrame) -> pd.DataFrame:
-    """清理 IDA 绘图所需列，避免空值影响曲线绘制。"""
+    """ IDA ?"""
 
     required = {"system", "record", "IM_g", "max_pid"}
     if ida.empty or not required.issubset(ida.columns):
@@ -639,7 +625,7 @@ def _prepare_ida_data(ida: pd.DataFrame) -> pd.DataFrame:
 
 
 def _draw_ida_system(ax: plt.Axes, group: pd.DataFrame, system: str, show_label: bool = True) -> None:
-    """在给定坐标轴上绘制单个结构体系的 IDA 记录曲线和均值曲线。"""
+    """ IDA ?"""
 
     color = _system_color(system)
     record_color = _lighten(color, 0.60)
@@ -663,7 +649,7 @@ def _draw_ida_system(ax: plt.Axes, group: pd.DataFrame, system: str, show_label:
 
 
 def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
-    """统一设置 IDA 图坐标轴和数据不足提示。"""
+    """ IDA ?"""
 
     if ida["IM_g"].nunique() < 3:
         ax.text(
@@ -682,7 +668,7 @@ def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
 
 
 def plot_ida(config: StudyConfig, ida: pd.DataFrame, out: Path) -> None:
-    """绘制 IDA 总对比曲线，并为各结构体系分别输出单独图件。"""
+    """ IDA ?"""
 
     _style()
     ida = _prepare_ida_data(ida)
@@ -714,7 +700,7 @@ def plot_ida(config: StudyConfig, ida: pd.DataFrame, out: Path) -> None:
 
 
 def _positive_annual_frequencies(frame: pd.DataFrame, config: StudyConfig | None = None) -> np.ndarray:
-    """提取结果表中的正年超越频率，用于统一纵轴范围。"""
+    """Doc."""
 
     if frame.empty or "annual_frequency" not in frame.columns:
         return np.array([], dtype=float)
@@ -725,7 +711,7 @@ def _positive_annual_frequencies(frame: pd.DataFrame, config: StudyConfig | None
 
 
 def _shared_annual_frequency_limits(config: StudyConfig | None = None) -> tuple[float, float]:
-    """返回危险性曲线和风险超越曲线共用的年超越频率纵轴范围。"""
+    """Doc."""
 
     root = project_root()
     values: list[np.ndarray] = []
@@ -753,7 +739,7 @@ def _shared_annual_frequency_limits(config: StudyConfig | None = None) -> tuple[
 
 
 def _format_annual_frequency_axis(ax: plt.Axes, config: StudyConfig | None = None) -> None:
-    """把年超越频率纵轴设为统一的对数范围。"""
+    """?"""
 
     ax.set_yscale("log")
     ax.set_ylim(*_shared_annual_frequency_limits(config))
@@ -761,7 +747,7 @@ def _format_annual_frequency_axis(ax: plt.Axes, config: StudyConfig | None = Non
 
 
 def plot_hazard(config: StudyConfig, out: Path) -> None:
-    """绘制地震危险性曲线。"""
+    """?"""
 
     curve_path = project_root() / "results" / "hazard_curve.csv"
     anchors_path = project_root() / "results" / "hazard_anchors.csv"
@@ -845,7 +831,7 @@ def plot_hazard(config: StudyConfig, out: Path) -> None:
 
 
 def _bar_axis_position(sa: float, im_values: list[float]) -> float:
-    """把连续 Sa 值映射到离散柱状图的横坐标位置。"""
+    """?Sa ?"""
 
     values = np.asarray(im_values, dtype=float)
     positions = np.arange(len(values), dtype=float)
@@ -863,11 +849,8 @@ def _bar_axis_position(sa: float, im_values: list[float]) -> float:
 
 
 def _loss_x_values(base: pd.DataFrame) -> tuple[str, list[float], list[str]]:
-    """返回损失类图件使用的共同横轴。
-
-    新损失流程使用共同年均超越频率，因此横轴显示重现期；旧结果缺少
-    ``annual_frequency`` 时回退到原来的 Sa/IM 横轴。
-    """
+    """?
+    ?    ``annual_frequency``  Sa/IM ?    """
 
     if "annual_frequency" in base.columns and base["annual_frequency"].notna().any():
         frequencies = sorted(base["annual_frequency"].astype(float).unique(), reverse=True)
@@ -879,7 +862,7 @@ def _loss_x_values(base: pd.DataFrame) -> tuple[str, list[float], list[str]]:
 
 
 def _grouped_bar_layout(system_count: int) -> tuple[float, np.ndarray]:
-    """返回并列柱图的柱宽和偏移，避免多体系柱子重叠。"""
+    """Doc."""
 
     if system_count <= 1:
         return 0.48, np.array([0.0])
@@ -895,7 +878,7 @@ def _add_return_period_lines(
     config: StudyConfig | None = None,
     x_column: str = "IM_g",
 ) -> None:
-    """在维修损失柱状图中标出小震、中震和大震对应的 Sa 位置。"""
+    """Doc."""
 
     anchors_path = project_root() / "results" / "hazard_anchors.csv"
     if not anchors_path.exists() or not x_values:
@@ -937,7 +920,7 @@ def _add_return_period_lines(
 
 
 def _lognormal_probability(sa_values: np.ndarray, median: float, logstd: float) -> np.ndarray:
-    """按对数正态分布参数计算给定 Sa 下的超越概率。"""
+    """Doc."""
 
     safe_sa = np.maximum(np.asarray(sa_values, dtype=float), 1.0e-12)
     if median <= 0.0 or logstd <= 0.0:
@@ -946,7 +929,7 @@ def _lognormal_probability(sa_values: np.ndarray, median: float, logstd: float) 
 
 
 def _fit_lognormal_probability(im_values: np.ndarray, event_counts: np.ndarray, sample_counts: np.ndarray) -> tuple[float, float] | None:
-    """用二项似然拟合事件概率的对数正态 CDF 参数。"""
+    """Doc."""
 
     im = np.asarray(im_values, dtype=float)
     events = np.asarray(event_counts, dtype=float)
@@ -987,7 +970,7 @@ def _fit_lognormal_probability(im_values: np.ndarray, event_counts: np.ndarray, 
 
 
 def _bool_series(values: pd.Series) -> pd.Series:
-    """把 CSV 中可能出现的布尔字符串统一转换为布尔序列。"""
+    """?CSV ?"""
 
     if values.dtype == bool:
         return values
@@ -995,7 +978,7 @@ def _bool_series(values: pd.Series) -> pd.Series:
 
 
 def _current_ida_rows_for_fragility(config: StudyConfig, ida: pd.DataFrame, system: str) -> pd.DataFrame:
-    """筛选当前配置对应的 IDA 行，避免用旧模型或旧分析步长拟合倒塌概率。"""
+    """Doc."""
 
     system_ida = ida[ida["system"].astype(str) == system].copy()
     if system_ida.empty:
@@ -1024,13 +1007,13 @@ def _current_ida_rows_for_fragility(config: StudyConfig, ida: pd.DataFrame, syst
 
 
 def _angle_limit_state_values(config: StudyConfig) -> list[float]:
-    """返回角钢节点损伤状态转角阈值，供箱线图绘制水平参考线。"""
+    """Doc."""
 
     return [float(value) for value in config.custom_angle.limit_states if np.isfinite(float(value))]
 
 
 def _rotation_limit_state_values(config: StudyConfig, system: str) -> list[float]:
-    """按结构体系返回节点转角箱线图使用的损伤状态阈值。"""
+    """?"""
 
     if system == "mrf" and config.model_variant == "imk":
         return [float(value) for value in mrf_imk_rotation_limit_state_summary(config)]
@@ -1038,7 +1021,7 @@ def _rotation_limit_state_values(config: StudyConfig, system: str) -> list[float
 
 
 def _draw_angle_limit_state_lines(ax: plt.Axes, limit_states: list[float]) -> list[Line2D]:
-    """在单个坐标轴上绘制 DS1--DS3 转角阈值线，并返回图例句柄。"""
+    """Doc."""
 
     colors = [BASE_COLORS["rose"], BASE_COLORS["purple"], BASE_COLORS["blue"]]
     linestyles = [":", "--", "-."]
@@ -1052,7 +1035,7 @@ def _draw_angle_limit_state_lines(ax: plt.Axes, limit_states: list[float]) -> li
 
 
 def _rotation_boxplot_axes(count: int) -> tuple[plt.Figure, np.ndarray]:
-    """按分面数量创建节点转角箱线图画布。"""
+    """Doc."""
 
     if count <= 1:
         rows, cols = 1, 1
@@ -1068,7 +1051,7 @@ def _rotation_boxplot_axes(count: int) -> tuple[plt.Figure, np.ndarray]:
 
 
 def _format_rotation_boxplot_axis(ax: plt.Axes, im_values: list[float], title: str, *, show_xticks: bool) -> None:
-    """统一设置节点转角箱线图单个分面的坐标轴格式。"""
+    """?"""
 
     ax.set_title(title)
     ax.set_xlim(-0.6, max(len(im_values) - 0.4, 0.6))
@@ -1078,7 +1061,7 @@ def _format_rotation_boxplot_axis(ax: plt.Axes, im_values: list[float], title: s
 
 
 def _draw_rotation_boxes(ax: plt.Axes, grouped: pd.core.groupby.DataFrameGroupBy, column: str, im_values: list[float], color: str) -> float:
-    """在指定分面内绘制一个转角 EDP 随 Sa 变化的箱线图，并返回该分面的最大值。"""
+    """?EDP ?Sa ?"""
 
     data: list[np.ndarray] = []
     positions: list[int] = []
@@ -1116,7 +1099,7 @@ def _draw_rotation_boxes(ax: plt.Axes, grouped: pd.core.groupby.DataFrameGroupBy
 
 
 def _rotation_boxplot_sample_values(frame: pd.DataFrame, panels: list[tuple[str, str]]) -> np.ndarray:
-    """汇总当前箱线图所有分面的有限转角样本，用于统一计算纵轴范围。"""
+    """Doc."""
 
     samples: list[np.ndarray] = []
     for _, column in panels:
@@ -1132,7 +1115,7 @@ def _rotation_boxplot_sample_values(frame: pd.DataFrame, panels: list[tuple[str,
 
 
 def _rotation_boxplot_y_max(frame: pd.DataFrame, panels: list[tuple[str, str]], limit_states: list[float]) -> float:
-    """根据 98% 分位和损伤阈值计算节点转角箱线图的紧凑纵轴上限。"""
+    """ 98% ?"""
 
     values = _rotation_boxplot_sample_values(frame, panels)
     limit_floor = max([*limit_states, 1.0e-6]) * 1.20
@@ -1144,14 +1127,13 @@ def _rotation_boxplot_y_max(frame: pd.DataFrame, panels: list[tuple[str, str]], 
     full_y_max = max(data_max, limit_floor) * 1.08
     compact_y_max = max(quantile_value * 1.15, limit_floor)
 
-    # 只有最大值明显脱离主体分布时才压缩纵轴，避免普通高值被误判为离群点。
     if quantile_value > 0.0 and data_max > quantile_value * 1.30 and compact_y_max < full_y_max * 0.95:
         return compact_y_max
     return full_y_max
 
 
 def _story_rotation_boxplot_data(config: StudyConfig, system_ida: pd.DataFrame) -> list[tuple[str, str]]:
-    """整理按楼层汇总的节点转角箱线图列。"""
+    """Doc."""
 
     panels: list[tuple[str, str]] = []
     for story in range(1, config.num_stories + 1):
@@ -1165,7 +1147,7 @@ def _story_rotation_boxplot_data(config: StudyConfig, system_ida: pd.DataFrame) 
 
 
 def _pra_rotation_boxplot_data(config: StudyConfig, system: str, system_ida: pd.DataFrame) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
-    """整理按 PRA 节点位置汇总的节点转角箱线图列。"""
+    """Doc."""
 
     frame = system_ida.copy()
     panels: list[tuple[str, str]] = []
@@ -1194,7 +1176,7 @@ def _plot_rotation_boxplot_panels(
     filename: str,
     title_suffix: str,
 ) -> None:
-    """绘制一个结构体系的多分面节点转角箱线图。"""
+    """Doc."""
 
     if frame.empty or not panels:
         return
@@ -1210,8 +1192,7 @@ def _plot_rotation_boxplot_panels(
     legend_handles: list[Line2D] = []
     cols = int(round(len(axes) / max(int(np.ceil(len(axes) / 4)), 1))) if len(axes) > 4 else min(len(axes), 2)
     for panel_index, (ax, (panel_title, column)) in enumerate(zip(axes, panels)):
-        # 每个分面对应一个楼层或一个节点位置，箱线图样本来自不同地震波记录。
-        _draw_rotation_boxes(ax, grouped, column, im_values, color)
+        # ?        _draw_rotation_boxes(ax, grouped, column, im_values, color)
         legend_handles = _draw_angle_limit_state_lines(ax, limit_states)
         show_xticks = len(panels) <= 4 or panel_index >= len(axes) - max(cols, 1)
         _format_rotation_boxplot_axis(ax, im_values, panel_title, show_xticks=show_xticks)
@@ -1247,7 +1228,7 @@ def _plot_rotation_boxplot_panels(
 
 
 def plot_node_rotation_boxplots(config: StudyConfig, ida: pd.DataFrame, out: Path) -> None:
-    """基于已有 IDA 转角 EDP 绘制楼层和节点位置箱线图。"""
+    """Doc."""
 
     if ida.empty or "system" not in ida.columns or "IM_g" not in ida.columns:
         return
@@ -1281,7 +1262,7 @@ def plot_node_rotation_boxplots(config: StudyConfig, ida: pd.DataFrame, out: Pat
 
 
 def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFrame:
-    """始终基于当前 IDA 结果重新拟合倒塌易损性参数表。"""
+    """Doc."""
 
     path = project_root() / "results" / "collapse_fragility_params.csv"
     columns = ["system", "median_g", "logstd", "drift_limit", "source_ida_schema", "source_ida_delta_t"]
@@ -1336,7 +1317,7 @@ def _load_or_fit_collapse_fragility(config: StudyConfig, out: Path) -> pd.DataFr
 
 
 def _fit_irreparable_fragility(config: StudyConfig, loss: pd.DataFrame, out: Path) -> pd.DataFrame:
-    """由损失样本中不可修复概率拟合对数正态 CDF 参数表。"""
+    """?CDF ?"""
 
     columns = ["system", IRREPARABLE_RATIO_COLUMN, "median_g", "logstd", "source"]
     base = loss[loss["angle_cost_factor"] == 1.0]
@@ -1407,7 +1388,7 @@ def _add_probability_cdf_curves(
     out: Path,
     x_column: str = "IM_g",
 ) -> tuple[plt.Axes, list[Line2D]]:
-    """在损失柱状图右轴叠加倒塌和不可修复概率 CDF 曲线。"""
+    """Doc."""
 
     probability_ax = ax.twinx()
     probability_ax.set_ylabel("Probability")
@@ -1493,7 +1474,7 @@ def _plot_collapse_irreparable_probability(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """把倒塌概率和不可修复概率单独绘制为重现期横轴曲线图。"""
+    """Doc."""
 
     if not x_values:
         return
@@ -1577,7 +1558,7 @@ def _plot_collapse_irreparable_probability(
 
 
 def _external_legend(ax: plt.Axes, handles: list, *, anchor_x: float = 1.16) -> None:
-    """在图外右侧布置统一图例。"""
+    """Doc."""
 
     ax.legend(
         handles=handles,
@@ -1594,7 +1575,7 @@ def _external_legend(ax: plt.Axes, handles: list, *, anchor_x: float = 1.16) -> 
 
 
 def _component_label(component_id: str) -> str:
-    """把较长的构件 ID 压缩为适合直方图横轴的标签。"""
+    """Doc."""
 
     text = str(component_id)
     if text.startswith("CUSTOM.REPLACEABLE_ANGLE."):
@@ -1610,7 +1591,7 @@ def _design_level_targets(
     system: str | None = None,
     x_column: str = "IM_g",
 ) -> list[dict[str, float | str]]:
-    """读取危险性锚点，并匹配最接近的已有损失 IM 点。"""
+    """?IM ?"""
 
     anchors_path = project_root() / "results" / "hazard_anchors.csv"
     if not anchors_path.exists() or not im_values:
@@ -1656,7 +1637,7 @@ def _representative_design_level_targets(
     system: str | None = None,
     x_column: str = "IM_g",
 ) -> list[dict[str, float | str]]:
-    """选择设计烈度和若干更高烈度，避免曲线过于拥挤。"""
+    """Doc."""
 
     targets = _design_level_targets(config, im_values, system=system, x_column=x_column)
     im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
@@ -1686,7 +1667,7 @@ def _representative_design_level_targets(
 
 
 def _target_label(target: dict[str, float | str]) -> str:
-    """生成代表烈度曲线的英文图例标签。"""
+    """?"""
 
     level = str(target["level"])
     selected_im = float(target["selected_im_g"])
@@ -1696,7 +1677,7 @@ def _target_label(target: dict[str, float | str]) -> str:
 
 
 def _representative_target_colors(count: int) -> list[str]:
-    """为代表烈度曲线生成稳定且可区分的颜色。"""
+    """Doc."""
 
     colors = [
         BASE_COLORS["gold"],
@@ -1711,7 +1692,7 @@ def _representative_target_colors(count: int) -> list[str]:
 
 
 def _empirical_cdf(values: pd.Series) -> tuple[np.ndarray, np.ndarray]:
-    """把一组损失样本转换为经验 CDF 曲线坐标。"""
+    """Doc."""
 
     clean = values.astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     if clean.size == 0:
@@ -1732,7 +1713,7 @@ def _plot_loss_cdf_axis(
     *,
     show_legend: bool = True,
 ) -> None:
-    """在单个坐标轴上绘制一个结构体系的费用或时间 CDF。"""
+    """Plot mean sequential repair time composition."""
 
     colors = _representative_target_colors(len(targets))
     line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
@@ -1768,7 +1749,7 @@ def _plot_repair_cdf_by_system(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """分别为两个结构体系绘制代表性烈度下的维修费用和维修时间 CDF。"""
+    """Doc."""
 
     required = {"system", "IM_g", "repair_cost_total_usd", "repair_time_days"}
     if base.empty or not required.issubset(base.columns):
@@ -1829,7 +1810,7 @@ def _plot_repair_cdf_by_system(
 
 
 def _recovery_fraction_curve(recovery_time_days: pd.Series, days: np.ndarray) -> np.ndarray:
-    """按样本恢复时间计算震后各时刻的完全恢复比例。"""
+    """?"""
 
     recovery = recovery_time_days.astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
     if recovery.size == 0:
@@ -1847,7 +1828,7 @@ def _plot_recovery_fraction_by_system(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """分别为两个结构体系绘制代表性烈度下的功能完全恢复比例曲线。"""
+    """?"""
 
     required = {"system", "IM_g", "recovery_time_days"}
     if base.empty or not required.issubset(base.columns):
@@ -1900,7 +1881,7 @@ def _story_loss_targets(
     system: str | None = None,
     x_column: str = "IM_g",
 ) -> list[dict[str, float | str]]:
-    """为层损失分解图选择 5 个代表性烈度。"""
+    """ 5 ?"""
 
     design_targets = _design_level_targets(config, im_values, system=system, x_column=x_column)
     im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
@@ -1926,7 +1907,7 @@ def _story_loss_targets(
 
 
 def _parse_repair_sample_story(column: str) -> int | None:
-    """从 pelicun 维修样本列名末尾解析楼层编号。"""
+    """Doc."""
 
     parts = str(column).rsplit("-", maxsplit=3)
     if len(parts) != 4:
@@ -1944,10 +1925,8 @@ def _story_repair_cost_breakdown(
     irreparable_residual_drift_ratio: float | None = None,
     annual_frequency: float | None = None,
 ) -> pd.DataFrame:
-    """读取 pelicun 逐样本输出并按楼层汇总维修费用。
-
-    这里只统计 ``Cost-*`` 构件维修费用列，显式跳过倒塌和不可修复重建列。
-    """
+    """ pelicun ?
+    ?``Cost-*`` ?    """
 
     output_dir = _existing_pelicun_case_output_dir(system, im_value, 1.0, 1.0, irreparable_residual_drift_ratio, annual_frequency)
     sample = _read_numeric_pelicun_frame(output_dir / "output" / "DV_repair_sample.zip", compression="zip")
@@ -1993,7 +1972,7 @@ def _plot_story_loss_breakdown_by_system(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """分别绘制两个结构体系的逐层维修费用分解图。"""
+    """?"""
 
     order = {"mrf": 29, "angle_mrf": 30, "model_SC_angle_mrf": 31}
     for system in systems:
@@ -2087,10 +2066,8 @@ def _plot_component_contribution_axis(
     contribution: pd.DataFrame,
     system: str,
 ) -> None:
-    """绘制单个结构体系的构件维修费用贡献直方图。
-
-    横坐标保留 pelicun 分组输出中出现的全部构件，即使该水准下均值损失为 0。
-    """
+    """?
+    ?pelicun  0?    """
 
     ax.set_title(_system_label(system))
     if contribution.empty:
@@ -2105,7 +2082,6 @@ def _plot_component_contribution_axis(
             category=("category", lambda values: "structural" if "structural" in set(values) else "nonstructural"),
         )
     )
-    # 结构构件放在横坐标最左侧；每一类内部仍按平均损失从大到小排列。
     summary["category_order"] = summary["category"].map({"structural": 0, "nonstructural": 1}).fillna(2)
     summary = summary.sort_values(
         ["category_order", "mean_repair_cost_usd", "component_id"],
@@ -2137,7 +2113,7 @@ def _plot_component_loss_contributions(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """绘制 SLE、DBE、MCE 下的构件维修费用贡献图。"""
+    """ SLEBECE ?"""
 
     order = {"SLE": 20, "DBE": 21, "MCE": 22}
     for index, level in enumerate(config.levels, start=17):
@@ -2202,7 +2178,7 @@ def _plot_mean_repair_time(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """绘制平均顺序维修时间组成图，并叠加倒塌和不可修复概率 CDF。"""
+    """Doc."""
 
     required = {"system", x_column, *[column for column, _, _, _ in TIME_STACK_COLUMNS]}
     if not required.issubset(base.columns) or not x_values:
@@ -2249,8 +2225,84 @@ def _plot_mean_repair_time(
     _save(fig, out / f"15_mean_repair_time{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
 
 
+def _annual_frequency_increments(x_values: list[float], x_column: str) -> np.ndarray:
+    """Doc."""
+
+    if x_column != "annual_frequency" or not x_values:
+        return np.ones(len(x_values), dtype=float)
+    annual = np.asarray(x_values, dtype=float)
+    order = np.argsort(-annual)
+    sorted_annual = annual[order]
+    sorted_delta = np.maximum(0.0, sorted_annual - np.r_[sorted_annual[1:], 0.0])
+    delta = np.zeros_like(sorted_delta)
+    delta[order] = sorted_delta
+    return delta
+
+
+def _plot_annual_loss_contribution(
+    config: StudyConfig,
+    base: pd.DataFrame,
+    systems: list[str],
+    x_values: list[float],
+    x_column: str,
+    x_labels: list[str],
+    out: Path,
+    file_suffix: str = "",
+    irreparable_ratio: float | None = None,
+) -> None:
+    """Doc."""
+
+    required = {"system", x_column, *[column for column, _, _, _ in LOSS_STACK_COLUMNS]}
+    if x_column != "annual_frequency" or not required.issubset(base.columns) or not x_values:
+        return
+    fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+    x = np.arange(len(x_values), dtype=float)
+    delta_lambda = _annual_frequency_increments(x_values, x_column)
+    width, offsets = _grouped_bar_layout(len(systems))
+    summary = base.groupby(["system", x_column], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
+    for offset, system in zip(offsets, systems):
+        system_summary = summary[summary["system"] == system].set_index(x_column)
+        positions = x + offset
+        bottom = np.zeros(len(x_values), dtype=float)
+        for column, _, color, hatch in LOSS_STACK_COLUMNS:
+            conditional_cost = np.array(
+                [float(system_summary.loc[value, column]) if value in system_summary.index else 0.0 for value in x_values],
+                dtype=float,
+            )
+            values = conditional_cost * delta_lambda / 1000.0
+            ax.bar(
+                positions,
+                values,
+                width=width,
+                bottom=bottom,
+                color=color,
+                edgecolor=_darken(color, 0.50),
+                linewidth=0.25,
+                hatch=hatch,
+            )
+            bottom = bottom + values
+    component_handles = [
+        Patch(facecolor=color, edgecolor=_darken(color, 0.50), hatch=hatch, label=label)
+        for _, label, color, hatch in LOSS_STACK_COLUMNS
+    ]
+    ax.set_xticks(x)
+    ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
+    ax.set_xlabel("Return period (years)")
+    ax.set_ylabel("Mean annual loss contribution (kUSD/year)")
+    if irreparable_ratio is not None:
+        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
+    _add_return_period_lines(ax, x_values, config, x_column=x_column)
+    fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
+    note_handles = []
+    if systems:
+        order_text = ", ".join(_short_system_label(system) for system in systems)
+        note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
+    _external_legend(ax, component_handles + note_handles)
+    _save(fig, out / f"17_annual_loss_contribution{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
+
+
 def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
-    """绘制平均修复费用和韧性指标图。"""
+    """Doc."""
 
     _style()
     if not loss.empty:
@@ -2308,6 +2360,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             _save(fig, out / f"14_mean_repair_cost{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
             _plot_collapse_irreparable_probability(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
             _plot_mean_repair_time(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
+            _plot_annual_loss_contribution(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
             _plot_repair_cdf_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
             _plot_recovery_fraction_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
             _plot_story_loss_breakdown_by_system(config, systems, x_values, x_column, out, file_suffix, ratio)
@@ -2358,7 +2411,7 @@ def _plot_risk_exceedance(
     output_path: Path,
     irreparable_ratio: float | None = None,
 ) -> None:
-    """绘制维修费用或维修时间的年均超越次数曲线。"""
+    """Doc."""
 
     required = {"system", threshold_column, "annual_frequency"}
     if frame.empty or not required.issubset(frame.columns):
@@ -2401,11 +2454,9 @@ def _plot_risk_exceedance(
 
 
 def _smooth_exceedance_curve(x_values: np.ndarray, annual_frequency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """对风险超越曲线执行单调平滑重采样。
-
-    风险结果文件仍保留离散阈值点；这里只在绘图时把年超越频率强制为随阈值增大而不增，
-    并在 ``log(lambda)`` 空间插值到更密的横轴点，使论文图更接近连续风险曲线。
-    """
+    """?
+    
+     ``log(lambda)`` ?    """
 
     x = np.asarray(x_values, dtype=float)
     y = np.asarray(annual_frequency, dtype=float)
@@ -2422,8 +2473,7 @@ def _smooth_exceedance_curve(x_values: np.ndarray, annual_frequency: np.ndarray)
     y = grouped["y"].to_numpy(dtype=float)
     if x.size <= 2 or np.isclose(float(x.min()), float(x.max())):
         return x, y
-    # 对升序阈值，年超越频率应单调不增；从右向左累积最大值可消除离散噪声造成的反向小波动。
-    y = np.maximum.accumulate(y[::-1])[::-1]
+    # ?    y = np.maximum.accumulate(y[::-1])[::-1]
     x_dense = np.linspace(float(x.min()), float(x.max()), 240)
     y_dense = np.exp(np.interp(x_dense, x, np.log(np.maximum(y, 1.0e-16))))
     y_dense = np.maximum.accumulate(y_dense[::-1])[::-1]
@@ -2431,7 +2481,7 @@ def _smooth_exceedance_curve(x_values: np.ndarray, annual_frequency: np.ndarray)
 
 
 def plot_risk(config: StudyConfig, out: Path) -> None:
-    """绘制年均损失、维修费用和维修时间年超越频率图。"""
+    """Doc."""
 
     risk_path = project_root() / "results" / "risk_summary.csv"
     cost_exc_path = project_root() / "results" / "risk_repair_cost_exceedance.csv"
@@ -2492,7 +2542,7 @@ def plot_risk(config: StudyConfig, out: Path) -> None:
 
 
 def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) -> None:
-    """绘制不同水准下的层间位移角包络。"""
+    """?"""
 
     story_cols = [f"pid_story_{i}" for i in range(1, config.num_stories + 1)]
     if response.empty or not set(story_cols).issubset(response.columns):
@@ -2524,7 +2574,7 @@ def plot_drift_profiles(response: pd.DataFrame, config: StudyConfig, out: Path) 
 
 
 def create_design_level_figures(config: StudyConfig) -> None:
-    """根据可选三水准时程结果生成响应包络图。"""
+    """?"""
 
     root = project_root()
     out = root / "figures"
@@ -2535,7 +2585,7 @@ def create_design_level_figures(config: StudyConfig) -> None:
 
 
 def create_all_figures(config: StudyConfig) -> None:
-    """根据主流程结果生成论文图件。"""
+    """?"""
 
     root = project_root()
     out = root / "figures"
@@ -2551,3 +2601,8 @@ def create_all_figures(config: StudyConfig) -> None:
     if loss_path.exists() and resilience_path.exists():
         plot_loss(config, pd.read_csv(loss_path), pd.read_csv(resilience_path), out)
     plot_risk(config, out)
+
+
+
+
+
