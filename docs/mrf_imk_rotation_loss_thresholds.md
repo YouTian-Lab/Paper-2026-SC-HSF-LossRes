@@ -39,17 +39,20 @@ IDA 阶段记录 4 跨梁左右端共 8 个 IMK 梁端转角 EDP：
 | `PRA5`, `PRA6` | 第 3 跨左端、右端 |
 | `PRA7`, `PRA8` | 第 4 跨左端、右端 |
 
-损失评估按 5 个物理梁柱节点建模，避免把内部两侧有梁的节点重复计数：
+损失评估按 8 个梁端 IMK 节点构件建模。内部两侧都有梁的梁柱节点不再合并为一个物理节点，而是拆成左右两个独立梁端构件：
 
 | 自定义构件 ID | 损失 EDP | 阈值来源 |
 | --- | --- | --- |
 | `CUSTOM.MRF_IMK_NODE.PRA1` | `PRA1` | 第 1 跨左端 IMK 铰 |
-| `CUSTOM.MRF_IMK_NODE.PRA2_PRA3` | `PRA2_PRA3` | 第 1 跨右端与第 2 跨左端阈值的平均值 |
-| `CUSTOM.MRF_IMK_NODE.PRA4_PRA5` | `PRA4_PRA5` | 第 2 跨右端与第 3 跨左端阈值的平均值 |
-| `CUSTOM.MRF_IMK_NODE.PRA6_PRA7` | `PRA6_PRA7` | 第 3 跨右端与第 4 跨左端阈值的平均值 |
+| `CUSTOM.MRF_IMK_NODE.PRA2` | `PRA2` | 第 1 跨右端 IMK 铰，维修费用和工期取 FEMA 两侧梁节点后果函数的 0.5 倍 |
+| `CUSTOM.MRF_IMK_NODE.PRA3` | `PRA3` | 第 2 跨左端 IMK 铰，维修费用和工期取 FEMA 两侧梁节点后果函数的 0.5 倍 |
+| `CUSTOM.MRF_IMK_NODE.PRA4` | `PRA4` | 第 2 跨右端 IMK 铰，维修费用和工期取 FEMA 两侧梁节点后果函数的 0.5 倍 |
+| `CUSTOM.MRF_IMK_NODE.PRA5` | `PRA5` | 第 3 跨左端 IMK 铰，维修费用和工期取 FEMA 两侧梁节点后果函数的 0.5 倍 |
+| `CUSTOM.MRF_IMK_NODE.PRA6` | `PRA6` | 第 3 跨右端 IMK 铰，维修费用和工期取 FEMA 两侧梁节点后果函数的 0.5 倍 |
+| `CUSTOM.MRF_IMK_NODE.PRA7` | `PRA7` | 第 4 跨左端 IMK 铰，维修费用和工期取 FEMA 两侧梁节点后果函数的 0.5 倍 |
 | `CUSTOM.MRF_IMK_NODE.PRA8` | `PRA8` | 第 4 跨右端 IMK 铰 |
 
-内部节点的需求取相邻两个梁端峰值绝对转角的平均值；对应 fragility 阈值也取相邻两个梁端阈值的平均值，使需求和阈值采用一致的物理节点口径。
+每个构件直接使用对应梁端峰值绝对转角作为需求；对应 fragility 阈值也直接来自该梁端 IMK 骨架参数。由于内部节点拆成两个半节点构件，`PRA2` 至 `PRA7` 的维修费用和维修工期均按 FEMA P-58 两侧梁钢节点后果函数乘以 0.5 后使用。
 
 ## 楼层聚合
 
@@ -57,7 +60,7 @@ IDA 阶段记录 4 跨梁左右端共 8 个 IMK 梁端转角 EDP：
 
 $\theta_{j,DS}=\mathrm{median}_s\left(\theta_{j,s,DS}\right)$
 
-其中 $j$ 表示 5 个物理节点位置，$s$ 表示楼层。
+其中 $j$ 表示 8 个梁端节点构件位置，$s$ 表示楼层。
 
 ## 钢材牌号影响
 

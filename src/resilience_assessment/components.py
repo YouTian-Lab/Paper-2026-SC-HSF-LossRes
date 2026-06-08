@@ -31,11 +31,15 @@ MRF_IMK_ONE_SIDE_SOURCE_ID = "B.10.35.021"
 MRF_IMK_TWO_SIDE_SOURCE_ID = "B.10.35.031"
 MRF_IMK_NODE_DEMAND_GROUPS = (
     ("PRA1", ("PRA1",), MRF_IMK_ONE_SIDE_SOURCE_ID, "Exterior one-sided IMK connection at left frame edge"),
-    ("PRA2_PRA3", ("PRA2", "PRA3"), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior two-sided IMK connection between bay 1 and bay 2"),
-    ("PRA4_PRA5", ("PRA4", "PRA5"), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior two-sided IMK connection between bay 2 and bay 3"),
-    ("PRA6_PRA7", ("PRA6", "PRA7"), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior two-sided IMK connection between bay 3 and bay 4"),
+    ("PRA2", ("PRA2",), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior IMK connection half at bay 1 right end"),
+    ("PRA3", ("PRA3",), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior IMK connection half at bay 2 left end"),
+    ("PRA4", ("PRA4",), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior IMK connection half at bay 2 right end"),
+    ("PRA5", ("PRA5",), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior IMK connection half at bay 3 left end"),
+    ("PRA6", ("PRA6",), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior IMK connection half at bay 3 right end"),
+    ("PRA7", ("PRA7",), MRF_IMK_TWO_SIDE_SOURCE_ID, "Interior IMK connection half at bay 4 left end"),
     ("PRA8", ("PRA8",), MRF_IMK_ONE_SIDE_SOURCE_ID, "Exterior one-sided IMK connection at right frame edge"),
 )
+MRF_IMK_HALF_CONSEQUENCE_EDP_TYPES = ("PRA2", "PRA3", "PRA4", "PRA5", "PRA6", "PRA7")
 
 
 def component_directions(config: StudyConfig) -> tuple[str, ...]:
@@ -128,7 +132,7 @@ def mrf_imk_rotation_edp_types(config: StudyConfig) -> tuple[str, ...]:
 
 
 def mrf_imk_node_edp_groups(config: StudyConfig) -> tuple[tuple[str, tuple[str, ...], str, str], ...]:
-    """返回普通 MRF 5 个物理 IMK 节点与 8 个梁端铰 EDP 的映射关系。"""
+    """返回普通 MRF 8 个梁端 IMK 节点构件与基础转角 EDP 的映射关系。"""
 
     available = set(mrf_imk_rotation_edp_types(config))
     missing = sorted({edp for _, edps, _, _ in MRF_IMK_NODE_DEMAND_GROUPS for edp in edps} - available)
@@ -138,7 +142,7 @@ def mrf_imk_node_edp_groups(config: StudyConfig) -> tuple[tuple[str, tuple[str, 
 
 
 def mrf_imk_node_edp_types(config: StudyConfig) -> tuple[str, ...]:
-    """返回普通 MRF 损失分析中使用的 5 个物理节点转角 EDP。"""
+    """返回普通 MRF 损失分析中使用的 8 个梁端节点转角 EDP。"""
 
     return tuple(edp_type for edp_type, _, _, _ in mrf_imk_node_edp_groups(config))
 
@@ -218,8 +222,8 @@ def mrf_imk_direct_rotation_limit_states_by_edp(config: StudyConfig) -> dict[str
     DS1--DS3 分别取 ``theta_y``、``theta_y + 0.5 theta_p`` 和
     ``theta_y + theta_p``。这里的 ``theta_y`` 由 ``|My| / Ke`` 得到，
     ``theta_p`` 取 IMK 参数中的预峰值塑性转角；正负向分别计算后取较小值。
-    内部物理节点由左右相邻梁端共同代表，因此逐楼层取相邻梁端阈值的平均值，
-    再对 1--6 层取中位数作为该物理节点的 pelicun fragility 中值。
+    每个梁端构件直接采用自身梁端阈值，再对 1--6 层取中位数作为该梁端位置的
+    pelicun fragility 中值。
     """
 
     base_edp_limit_states: dict[str, list[tuple[float, float, float]]] = {
@@ -283,6 +287,7 @@ class PelicunComponent:
     quantity: float
     comment: str = ""
     edp_type: str = ""
+    repair_consequence_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -440,11 +445,12 @@ def sc_angle_components(config: StudyConfig) -> list[PelicunComponent]:
 
 
 def mrf_imk_node_components(config: StudyConfig) -> list[PelicunComponent]:
-    """返回普通 MRF 基于 IMK 转角需求的 5 个物理钢梁柱节点构件清单。"""
+    """返回普通 MRF 基于 IMK 转角需求的 8 个梁端钢梁柱节点构件清单。"""
 
     components: list[PelicunComponent] = []
     for direction in component_directions(config):
         for edp_type, _, source_id, comment in mrf_imk_node_edp_groups(config):
+            repair_scale = 0.5 if edp_type in MRF_IMK_HALF_CONSEQUENCE_EDP_TYPES else 1.0
             components.append(
                 PelicunComponent(
                     mrf_imk_node_component_id(edp_type),
@@ -456,6 +462,7 @@ def mrf_imk_node_components(config: StudyConfig) -> list[PelicunComponent]:
                     config.components.frame_count_per_direction,
                     f"{comment}; cloned from FEMA P-58 {source_id}.",
                     edp_type,
+                    repair_scale,
                 )
             )
     return components
@@ -653,6 +660,7 @@ def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
     units: list[str] = []
     source_ids: list[str] = []
     comments: list[str] = []
+    repair_scales: list[float] = []
     frag_theta_0: list[tuple[float, ...]] = []
     frag_theta_1: list[tuple[float, ...]] = []
     direct_limit_states = mrf_imk_direct_rotation_limit_states_by_edp(config)
@@ -673,6 +681,7 @@ def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
             units.append(component.units)
             source_ids.append(source_id)
             comments.append(component.comment)
+            repair_scales.append(float(component.repair_consequence_scale))
             frag_theta_0.append(direct_limit_states[component.edp_type])
             frag_theta_1.append(tuple(MRF_IMK_ROTATION_BETA for _ in direct_limit_states[component.edp_type]))
 
@@ -694,6 +703,7 @@ def mrf_imk_node_components_for_mdof(config: StudyConfig) -> pd.DataFrame:
     )
     frame["fema_source_component_id"] = source_ids
     frame["raw_fema_repair_consequence"] = True
+    frame["repair_consequence_scale"] = repair_scales
     frame["Comment"] = comments
     return frame
 

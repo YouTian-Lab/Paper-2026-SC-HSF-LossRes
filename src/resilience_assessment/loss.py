@@ -66,6 +66,7 @@ OCCUPANCY_TO_MDOF = {
 
 RAW_FEMA_REPAIR_COLUMN = "raw_fema_repair_consequence"
 FEMA_SOURCE_COMPONENT_COLUMN = "fema_source_component_id"
+REPAIR_CONSEQUENCE_SCALE_COLUMN = "repair_consequence_scale"
 
 
 def _truthy(value: object) -> bool:
@@ -76,6 +77,23 @@ def _truthy(value: object) -> bool:
     if value is None or pd.isna(value):
         return False
     return str(value).strip().lower() in {"1", "true", "yes", "y"}
+
+
+def _scale_repair_consequence_theta_0(value: object, scale: float) -> object:
+    """按比例缩放 FEMA P-58 repair consequence 的 Theta_0 后果值。"""
+
+    if abs(float(scale) - 1.0) < 1.0e-12 or _is_missing(value):
+        return value
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value) * float(scale)
+    text = str(value)
+    value_part, separator, quantity_part = text.partition("|")
+    try:
+        scaled_values = [f"{float(item) * float(scale):.12g}" for item in value_part.split(",")]
+    except ValueError:
+        return value
+    scaled_text = ",".join(scaled_values)
+    return f"{scaled_text}{separator}{quantity_part}" if separator else scaled_text
 
 
 def _is_missing(value: object) -> bool:
@@ -181,7 +199,14 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
         repair_rows: dict[str, dict[str, object]] = {}
         for cid, row in seen_ids.items():
             if _truthy(row.get(RAW_FEMA_REPAIR_COLUMN, False)):
-                self._add_raw_fema_repair_rows(repair_rows, cid, str(row[FEMA_SOURCE_COMPONENT_COLUMN]), fema_repair, max_ds)
+                self._add_raw_fema_repair_rows(
+                    repair_rows,
+                    cid,
+                    row,
+                    str(row[FEMA_SOURCE_COMPONENT_COLUMN]),
+                    fema_repair,
+                    max_ds,
+                )
             else:
                 self._add_numeric_custom_repair_rows(repair_rows, cid, row)
 
@@ -196,12 +221,14 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
         self,
         repair_rows: dict[str, dict[str, object]],
         cid: str,
+        component_row: pd.Series,
         source_id: str,
         fema_repair: pd.DataFrame,
         max_ds: int,
     ) -> None:
         """把 FEMA P-58 源构件的 Cost/Time 后果函数复制到自定义构件 ID。"""
 
+        consequence_scale = float(component_row.get(REPAIR_CONSEQUENCE_SCALE_COLUMN, 1.0))
         for dv in ("Cost", "Time"):
             source = fema_repair.loc[(source_id, dv)]
             row: dict[str, object] = {
@@ -213,6 +240,8 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
                 for field in ("Family", "Theta_0", "Theta_1", "LongLeadTime"):
                     value = source.get((f"DS{ds_i}", field), np.nan)
                     if not _is_missing(value):
+                        if field == "Theta_0":
+                            value = _scale_repair_consequence_theta_0(value, consequence_scale)
                         row[f"DS{ds_i}-{field}"] = value
             repair_rows[f"{cid}-{dv}"] = row
 
@@ -243,7 +272,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_material_config_cost_time_irrep_imk_direct_ds_avg_node_hazus_repl_v13"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_material_config_cost_time_irrep_imk_direct_ds_8_end_nodes_half_consequence_hazus_repl_v14"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -341,7 +370,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
             "component_id": MRF_IMK_NODE_COMPONENT_ID,
             "limit_states_by_edp": mrf_imk_direct_rotation_limit_states_by_edp(config),
             "limit_state_definition": "DS1=theta_y; DS2=theta_y+0.5theta_p; DS3=theta_y+theta_p",
-            "internal_node_combination": "average_adjacent_beam_end_rotations",
+            "internal_node_combination": "eight_independent_beam_end_nodes_with_half_consequence_for_interior_ends",
             "node_groups": [
                 {
                     "edp_type": edp_type,
@@ -413,7 +442,11 @@ def _combine_rotation_arrays(values: list[object], expected_size: int) -> np.nda
 
 
 def _add_mrf_imk_node_demand_columns(config: StudyConfig, system: str, frame: pd.DataFrame) -> pd.DataFrame:
-    """为普通 MRF 损失分析派生 5 个物理 IMK 节点的转角需求列。"""
+    """为普通 MRF 损失分析派生 IMK 节点转角需求列。
+
+    当前 8 个梁端构件直接使用基础 ``PRA1`` 至 ``PRA8``；该函数保留派生列能力，
+    仅用于兼容旧的组合 EDP 配置。
+    """
 
     if not uses_mrf_imk_rotation_components(config, system) or frame.empty:
         return frame

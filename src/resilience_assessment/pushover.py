@@ -51,7 +51,7 @@ from .utils import project_root
 
 
 HINGE_HYSTERESIS_STORY = 1
-HINGE_HYSTERESIS_BAY = 2
+HINGE_HYSTERESIS_BAY = 1
 SC_NODE_PT_AREA_MM2 = 3129.0
 SC_NODE_PT_MODULUS_MPA = 198000.0
 SC_NODE_PT_INITIAL_STRESS_MPA = {
@@ -263,7 +263,7 @@ def _representative_imk_hysteresis(config: StudyConfig) -> pd.DataFrame:
         bf=bf,
         tf=tf,
         tw=tw,
-        yield_stress_mpa=config.materials.main_frame_yield_strength_mpa,
+        yield_stress_mpa=config.materials.mrf_imk_beam_yield_strength_mpa(bay),
         element_length_mm=X_COORDS[bay] - X_COORDS[bay - 1],
         section_name=f"WBeamS{story}B{bay}",
         elastic_modulus_mpa=config.materials.elastic_modulus_mpa,
