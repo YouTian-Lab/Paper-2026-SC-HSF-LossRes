@@ -170,7 +170,7 @@ def _hinge_rotation_protocol() -> np.ndarray:
     以便展示节点模型在反复加载下的滞回耗能特征。
     """
 
-    peak_rotations = (0.003, 0.006, 0.009, 0.015, 0.025, 0.035)
+    peak_rotations = (0.003, 0.006, 0.009, 0.015, 0.025, 0.035, 0.045, 0.06)
     cycles_per_peak = 2
     points_per_branch = 12
     targets = [0.0]
@@ -448,6 +448,29 @@ def _pushover_control_node(wrapper, config: StudyConfig) -> int:
     return wrapper._floor_nodes[-1]
 
 
+def _cyclic_pushover_targets(config: StudyConfig, total_height: float) -> list[float]:
+    """生成逐级循环推覆的控制位移目标序列。
+
+    若配置给出 ``loading_roof_drift_ratios``，程序按每一级幅值执行
+    ``+amplitude`` 与 ``-amplitude`` 两个半循环，最后回到 0。若未配置逐级
+    幅值，则退回到旧版单圈 ``+target``、``-target``、``0`` 协议。
+    """
+
+    amplitudes = [float(value) for value in config.pushover.loading_roof_drift_ratios]
+    if not amplitudes:
+        amplitudes = [float(config.pushover.target_roof_drift_ratio)]
+    amplitudes = sorted({abs(value) for value in amplitudes if abs(value) > 0.0})
+    if not amplitudes:
+        raise ValueError("静力推覆加载幅值必须至少包含一个正数。")
+
+    targets: list[float] = []
+    for amplitude in amplitudes:
+        target_disp = float(total_height) * amplitude
+        targets.extend([target_disp, -target_disp])
+    targets.append(0.0)
+    return targets
+
+
 def _current_story_drifts(wrapper, config: StudyConfig) -> list[float]:
     """读取当前 OpenSees 状态下各层层间位移角。"""
 
@@ -693,15 +716,15 @@ def run_mrf_imk_rotation_threshold_calibration(config: StudyConfig) -> pd.DataFr
 
 
 def _run_system_cyclic_pushover(config: StudyConfig, system: str) -> pd.DataFrame:
-    """对单个结构体系运行一圈静力推覆滞回分析并返回力-位移时程。"""
+    """对单个结构体系运行逐级循环静力推覆并返回力-位移时程。"""
 
     wrapper = create_general_model_wrapper(config, system)
     wrapper.UniqueRecorderPrefix = f"{system}_cyclic_"
     total_height = float(sum(config.story_heights_mm))
-    target_disp = total_height * float(config.pushover.target_roof_drift_ratio)
+    target_displacements = _cyclic_pushover_targets(config, total_height)
     step_disp = max(total_height * float(config.pushover.step_roof_drift_ratio), 1.0e-6)
     failed, final_disp = wrapper.StaticPushover(
-        maxU=[target_disp, -target_disp, 0.0],
+        maxU=target_displacements,
         dU=step_disp,
         CFloor=config.pushover.control_floor,
         ifprint=False,
@@ -740,6 +763,8 @@ def _run_system_cyclic_pushover(config: StudyConfig, system: str) -> pd.DataFram
                 "success": not bool(failed),
                 "final_displacement_mm": float(final_disp),
                 "target_roof_drift_ratio": float(config.pushover.target_roof_drift_ratio),
+                "loading_protocol": "stepped_cyclic",
+                "step_roof_drift_ratio": float(config.pushover.step_roof_drift_ratio),
             }
         )
     return pd.DataFrame(rows)
@@ -801,7 +826,7 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
 
 
 def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:
-    """运行一圈静力推覆滞回分析，并输出力-位移曲线。"""
+    """运行逐级循环静力推覆滞回分析，并输出力-位移曲线。"""
 
     root = project_root()
     out = root / "figures"

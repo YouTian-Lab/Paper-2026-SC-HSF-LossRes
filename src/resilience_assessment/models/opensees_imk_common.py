@@ -89,7 +89,7 @@ def _beam_imk_params(
         _cached_beam_imk_params(
             story,
             bay,
-            materials.main_frame_yield_strength_mpa,
+            materials.mrf_imk_beam_yield_strength_mpa(bay),
             materials.elastic_modulus_mpa,
         )
     )

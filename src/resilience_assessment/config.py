@@ -26,6 +26,7 @@ class MaterialConfig:
     replaceable_angle_steel_grade: str
     edb_beam_segment_steel_grade: str
     elastic_modulus_mpa: float
+    mrf_imk_beam_steel_grades_by_bay: dict[int, str]
 
     @property
     def main_frame_yield_strength_mpa(self) -> float:
@@ -45,6 +46,16 @@ class MaterialConfig:
 
         return STEEL_GRADE_YIELD_STRENGTH_MPA[self.edb_beam_segment_steel_grade]
 
+    def mrf_imk_beam_steel_grade(self, bay: int) -> str:
+        """返回普通 MRF 的 IMK 梁端在指定跨使用的钢材牌号。"""
+
+        return self.mrf_imk_beam_steel_grades_by_bay.get(int(bay), self.main_frame_steel_grade)
+
+    def mrf_imk_beam_yield_strength_mpa(self, bay: int) -> float:
+        """返回普通 MRF 的 IMK 梁端在指定跨使用的名义屈服强度。"""
+
+        return STEEL_GRADE_YIELD_STRENGTH_MPA[self.mrf_imk_beam_steel_grade(bay)]
+
     def as_dict(self) -> dict[str, str | float]:
         """返回用于结果追踪和缓存签名的稳定材料参数字典。"""
 
@@ -56,16 +67,24 @@ class MaterialConfig:
             "edb_beam_segment_steel_grade": self.edb_beam_segment_steel_grade,
             "edb_beam_segment_yield_strength_mpa": self.edb_beam_segment_yield_strength_mpa,
             "elastic_modulus_mpa": self.elastic_modulus_mpa,
+            "mrf_imk_beam_steel_grades_by_bay": json.dumps(
+                {str(bay): grade for bay, grade in sorted(self.mrf_imk_beam_steel_grades_by_bay.items())},
+                sort_keys=True,
+            ),
         }
 
     @property
     def signature(self) -> str:
         """返回适合写入 IDA 和损失结果的简洁材料签名。"""
 
+        bay_grade_signature = "-".join(
+            f"B{bay}{grade}" for bay, grade in sorted(self.mrf_imk_beam_steel_grades_by_bay.items())
+        )
         return (
             f"main-{self.main_frame_steel_grade}_"
             f"angle-{self.replaceable_angle_steel_grade}_"
             f"edb-{self.edb_beam_segment_steel_grade}_"
+            f"mrfimk-{bay_grade_signature or 'main'}_"
             f"E-{self.elastic_modulus_mpa:g}"
         )
 
@@ -78,6 +97,7 @@ def default_material_config() -> MaterialConfig:
         replaceable_angle_steel_grade="Q235",
         edb_beam_segment_steel_grade="Q355",
         elastic_modulus_mpa=200000.0,
+        mrf_imk_beam_steel_grades_by_bay={1: "Q355", 4: "Q355"},
     )
 
 
@@ -176,6 +196,7 @@ class PushoverConfig:
     """静力推覆滞回分析控制参数。"""
 
     target_roof_drift_ratio: float
+    loading_roof_drift_ratios: list[float]
     step_roof_drift_ratio: float
     control_floor: str
     mode_shape_number: int
@@ -292,6 +313,22 @@ def _parse_steel_grade(value: object, field_name: str) -> str:
     return grade
 
 
+def _parse_bay_steel_grade_overrides(value: object) -> dict[int, str]:
+    """解析普通 MRF 的 IMK 梁端分跨钢材覆盖配置。"""
+
+    if value is None:
+        return {1: "Q355", 4: "Q355"}
+    if not isinstance(value, dict):
+        raise ValueError("materials.mrf_imk_beam_steel_grades_by_bay 必须是跨号到钢材牌号的字典。")
+    parsed: dict[int, str] = {}
+    for bay, grade in value.items():
+        bay_index = int(bay)
+        if bay_index < 1:
+            raise ValueError("materials.mrf_imk_beam_steel_grades_by_bay 的跨号必须为正整数。")
+        parsed[bay_index] = _parse_steel_grade(grade, f"materials.mrf_imk_beam_steel_grades_by_bay.{bay}")
+    return parsed
+
+
 def load_config(path: Path) -> StudyConfig:
     """从 JSON 文件读取研究配置。
 
@@ -402,6 +439,9 @@ def load_config(path: Path) -> StudyConfig:
             "materials.edb_beam_segment_steel_grade",
         ),
         elastic_modulus_mpa=float(materials_raw.get("elastic_modulus_mpa", 200000.0)),
+        mrf_imk_beam_steel_grades_by_bay=_parse_bay_steel_grade_overrides(
+            materials_raw.get("mrf_imk_beam_steel_grades_by_bay")
+        ),
     )
     if materials.elastic_modulus_mpa <= 0.0:
         raise ValueError("materials.elastic_modulus_mpa 必须为正数。")
@@ -434,8 +474,16 @@ def load_config(path: Path) -> StudyConfig:
         custom_angle=custom_angle,
         loss=loss_config,
         pushover=PushoverConfig(
-            target_roof_drift_ratio=float(raw.get("pushover", {}).get("target_roof_drift_ratio", 0.02)),
-            step_roof_drift_ratio=float(raw.get("pushover", {}).get("step_roof_drift_ratio", 0.0002)),
+            target_roof_drift_ratio=float(raw.get("pushover", {}).get("target_roof_drift_ratio", 0.03)),
+            loading_roof_drift_ratios=(
+                _parse_positive_float_list(
+                    raw.get("pushover", {})["loading_roof_drift_ratios"],
+                    "pushover.loading_roof_drift_ratios",
+                )
+                if "loading_roof_drift_ratios" in raw.get("pushover", {})
+                else []
+            ),
+            step_roof_drift_ratio=float(raw.get("pushover", {}).get("step_roof_drift_ratio", 0.00005)),
             control_floor=str(raw.get("pushover", {}).get("control_floor", "roof")),
             mode_shape_number=int(raw.get("pushover", {}).get("mode_shape_number", 1)),
         ),

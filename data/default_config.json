@@ -17,6 +17,10 @@
     "main_frame_steel_grade": "Q460",
     "replaceable_angle_steel_grade": "Q235",
     "edb_beam_segment_steel_grade": "Q355",
+    "mrf_imk_beam_steel_grades_by_bay": {
+      "1": "Q355",
+      "4": "Q355"
+    },
     "elastic_modulus_mpa": 200000.0
   },
   "levels": [
@@ -141,8 +145,17 @@
     "use_mrf_imk_rotation_components": true
   },
   "pushover": {
-    "target_roof_drift_ratio": 0.02,
-    "step_roof_drift_ratio": 0.0002,
+    "target_roof_drift_ratio": 0.03,
+    "loading_roof_drift_ratios": [
+      0.0025,
+      0.005,
+      0.01,
+      0.015,
+      0.02,
+      0.025,
+      0.03
+    ],
+    "step_roof_drift_ratio": 0.00005,
     "control_floor": "roof",
     "mode_shape_number": 1
   }

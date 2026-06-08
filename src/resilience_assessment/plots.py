@@ -723,6 +723,39 @@ def _draw_ida_system(ax: plt.Axes, group: pd.DataFrame, system: str, show_label:
     )
 
 
+def _ida_x_axis_right_percent(ida: pd.DataFrame) -> float:
+    """根据当前 IDA 数据自动确定横坐标右边界。
+
+    倒塌后的极大位移点常代表动力失稳后的数值发散，不适合作为图幅范围依据。
+    因此优先使用未倒塌工况的最大 PID，并留 10% 余量后取整。
+    """
+
+    if ida.empty or "max_pid" not in ida.columns:
+        return 1.0
+    values = pd.to_numeric(ida["max_pid"], errors="coerce") * 100.0
+    values = values[np.isfinite(values) & (values >= 0.0)]
+    if values.empty:
+        return 1.0
+    candidates = values
+    if "collapse" in ida.columns:
+        noncollapse_mask = ~_bool_series(ida.loc[values.index, "collapse"])
+        noncollapse_values = values[noncollapse_mask.to_numpy(dtype=bool)]
+        if not noncollapse_values.empty:
+            candidates = noncollapse_values
+    raw_right = max(float(candidates.max()) * 1.10, 1.0)
+    if raw_right <= 2.0:
+        step = 0.25
+    elif raw_right <= 5.0:
+        step = 0.5
+    elif raw_right <= 10.0:
+        step = 1.0
+    elif raw_right <= 20.0:
+        step = 2.0
+    else:
+        step = 5.0
+    return float(np.ceil(raw_right / step) * step)
+
+
 def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
     """ IDA ?"""
 
@@ -739,7 +772,7 @@ def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
         )
     ax.set_xlabel("Peak interstory drift ratio (%)")
     ax.set_ylabel(r"$S_a(T_1)$ (g)")
-    ax.set_xlim(0.0, 20)
+    ax.set_xlim(0.0, _ida_x_axis_right_percent(ida))
 
 
 def plot_ida(config: StudyConfig, ida: pd.DataFrame, out: Path) -> None:
