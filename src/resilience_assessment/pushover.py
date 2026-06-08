@@ -28,8 +28,6 @@ from .ida import create_general_model_wrapper, effective_model_variant, _mrf_imk
 from .models.imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters
 from .models import model_SC_angle_mrf as sc_angle_model
 from .models.opensees_common import (
-    ES,
-    FY,
     X_COORDS,
     beam_dimensions_for_story,
     create_hybrid_hinge,
@@ -155,10 +153,7 @@ def _remove_old_model_stage_figures(out: Path) -> None:
                 zh_path.unlink()
     for name in (
         "5_hinge_hysteresis_moment_rotation.pdf",
-        "5_cyclic_pushover_curve.pdf",
-        "6_cyclic_pushover_curve.pdf",
         "7_hinge_hysteresis_moment_rotation.pdf",
-        "8_cyclic_pushover_curve.pdf",
     ):
         path = out / name
         if path.exists():
@@ -257,7 +252,7 @@ def _run_single_spring_protocol(define_spring) -> pd.DataFrame:
     return pd.DataFrame(response)
 
 
-def _representative_imk_hysteresis() -> pd.DataFrame:
+def _representative_imk_hysteresis(config: StudyConfig) -> pd.DataFrame:
     """计算普通 MRF 代表性梁端 IMK 节点的多圈滞回响应。"""
 
     story = HINGE_HYSTERESIS_STORY
@@ -268,9 +263,10 @@ def _representative_imk_hysteresis() -> pd.DataFrame:
         bf=bf,
         tf=tf,
         tw=tw,
-        yield_stress_mpa=FY,
+        yield_stress_mpa=config.materials.main_frame_yield_strength_mpa,
         element_length_mm=X_COORDS[bay] - X_COORDS[bay - 1],
         section_name=f"WBeamS{story}B{bay}",
+        elastic_modulus_mpa=config.materials.elastic_modulus_mpa,
         warn=False,
     )
 
@@ -290,15 +286,21 @@ def _representative_imk_hysteresis() -> pd.DataFrame:
     return response
 
 
-def _representative_angle_hysteresis() -> pd.DataFrame:
+def _representative_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
     """计算 Angle-MRF 代表性可更换角钢节点的多圈滞回响应。"""
 
     story = HINGE_HYSTERESIS_STORY
     bay = HINGE_HYSTERESIS_BAY
     d, bf, tf, tw = beam_dimensions_for_story(story)
-    ix, my_beam = get_beam_properties(d, bf, tf, tw)
+    ix, my_beam = get_beam_properties(
+        d,
+        bf,
+        tf,
+        tw,
+        fy=config.materials.replaceable_angle_yield_strength_mpa,
+    )
     span = X_COORDS[bay] - X_COORDS[bay - 1]
-    k_theta = 10.0 * ES * ix / span
+    k_theta = 10.0 * config.materials.elastic_modulus_mpa * ix / span
     angle_yield_moment = 0.5 * my_beam
 
     def define_spring(mat_tag: int, element_tag: int, node_i: int, node_j: int) -> None:
@@ -312,7 +314,7 @@ def _representative_angle_hysteresis() -> pd.DataFrame:
     return response
 
 
-def _representative_sc_angle_hysteresis() -> pd.DataFrame:
+def _representative_sc_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
     """计算 SC angle 完整节点的多圈弯矩-转角滞回响应。"""
 
     story = HINGE_HYSTERESIS_STORY
@@ -327,7 +329,7 @@ def _representative_sc_angle_hysteresis() -> pd.DataFrame:
 
         dissipative_mat_tag = mat_tag + 100
         centering_mat_tag = mat_tag + 200
-        hinge_yield_moment, hinge_stiffness = sc_angle_model.SC_ROTATIONAL_MATERIALS[int(story)]
+        hinge_yield_moment, hinge_stiffness = sc_angle_model.sc_rotational_materials(config.materials)[int(story)]
         pt_axial_stiffness = SC_NODE_PT_MODULUS_MPA * SC_NODE_PT_AREA_MM2 / SC_NODE_PT_EFFECTIVE_LENGTH_MM
         pt_rotational_stiffness = pt_axial_stiffness * SC_NODE_PT_LEVER_ARM_MM**2
         pt_initial_force = SC_NODE_PT_INITIAL_STRESS_MPA[int(story)] * SC_NODE_PT_AREA_MM2
@@ -362,15 +364,18 @@ def _representative_sc_angle_hysteresis() -> pd.DataFrame:
 
 
 def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
-    """绘制 IMK、角钢和 SC 节点的多圈弯矩-转角滞回曲线。"""
+    """绘制 IMK、可更换角钢节点和 SC 节点的多圈弯矩-转角滞回曲线。
+
+    可更换角钢节点是节点本构对比的基准对象，因此无论正式分析体系列表中是否
+    包含 ``angle_mrf``，均在该图中绘制其代表性滞回响应。
+    """
 
     frames: list[pd.DataFrame] = []
     if "mrf" in config.systems:
-        frames.append(_representative_imk_hysteresis())
-    if "angle_mrf" in config.systems:
-        frames.append(_representative_angle_hysteresis())
+        frames.append(_representative_imk_hysteresis(config))
+    frames.append(_representative_angle_hysteresis(config))
     if "model_SC_angle_mrf" in config.systems:
-        frames.append(_representative_sc_angle_hysteresis())
+        frames.append(_representative_sc_angle_hysteresis(config))
     hysteresis = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     if hysteresis.empty:
         return hysteresis

@@ -11,14 +11,16 @@ from pathlib import Path
 
 import openseespy.opensees as ops
 
+from ..config import MaterialConfig, default_material_config
+
 
 X_COORDS = [-9000.0, -7500.0, 0.0, 7500.0, 9000.0]
 Y_COORDS = [0.0, 5000.0, 9000.0, 13000.0, 17000.0, 21000.0, 25000.0]
 P_LOADS = [28126.0, 168756.0, 281260.0, 168756.0, 28126.0]
 
 G = 9800.0
-FY = 460.0
-ES = 200000.0
+FY = default_material_config().main_frame_yield_strength_mpa
+ES = default_material_config().elastic_modulus_mpa
 STEEL_B = 0.01
 NP_INTEGRATION = 5
 
@@ -83,10 +85,17 @@ def define_w_section(sec_id: int, mat_id: int, d: float, bf: float, tf: float, t
     ops.patch("rect", mat_id, nftf, nfbf, y3, z1, y4, z4)
 
 
-def define_materials_and_sections() -> None:
+def define_materials_and_sections(materials: MaterialConfig | None = None) -> None:
     """定义钢材本构、梁柱纤维截面和梁柱积分规则。"""
 
-    ops.uniaxialMaterial("Steel01", MAT_ID_STEEL, FY, ES, STEEL_B)
+    materials = materials or default_material_config()
+    ops.uniaxialMaterial(
+        "Steel01",
+        MAT_ID_STEEL,
+        materials.main_frame_yield_strength_mpa,
+        materials.elastic_modulus_mpa,
+        STEEL_B,
+    )
 
     nfdw, nftw, nfbf, nftf = 10, 5, 15, 5
 
@@ -217,7 +226,10 @@ def create_standard_beams() -> None:
             ops.element("forceBeamColumn", ele_tag, node_i, node_j, BEAM_TRANSF_TAG, int_tag)
 
 
-def create_angle_beam_assemblies(offset: float = 200.0) -> None:
+def create_angle_beam_assemblies(
+    offset: float = 200.0,
+    materials: MaterialConfig | None = None,
+) -> None:
     """建立可更换耗能角钢框架的梁端角钢组件。
 
     原始 ``Model_AngleMRF.tcl`` 对 4 跨梁端都设置了角钢转动铰。本函数
@@ -225,21 +237,28 @@ def create_angle_beam_assemblies(offset: float = 200.0) -> None:
     对应损失评估中的 ``PRA1`` 至 ``PRA8`` 自定义转角 EDP。
     """
 
+    materials = materials or default_material_config()
     a_rigid = 1.0e5
-    e_rigid = 2.0e5
+    e_rigid = materials.elastic_modulus_mpa
     i_rigid = 1.0e8
 
     for story in range(1, 7):
         int_tag = BEAM_INT_TAGS[story]
         d, bf, tf, tw = beam_dimensions_for_story(story)
-        ix, my_beam = get_beam_properties(d, bf, tf, tw)
+        ix, my_beam = get_beam_properties(
+            d,
+            bf,
+            tf,
+            tw,
+            fy=materials.replaceable_angle_yield_strength_mpa,
+        )
         m_y_fc = 0.5 * my_beam
 
         for bay in range(1, 5):
             x_left = X_COORDS[bay - 1]
             x_right = X_COORDS[bay]
             l_beam = x_right - x_left
-            k_theta = 10.0 * ES * ix / l_beam
+            k_theta = 10.0 * materials.elastic_modulus_mpa * ix / l_beam
 
             x_hinge_l = x_left + offset
             x_hinge_r = x_right - offset

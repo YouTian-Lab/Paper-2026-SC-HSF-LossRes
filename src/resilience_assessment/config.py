@@ -7,6 +7,78 @@ import json
 from pathlib import Path
 
 MODEL_VARIANTS = {"imk", "original"}
+STEEL_GRADE_YIELD_STRENGTH_MPA = {
+    "Q235": 235.0,
+    "Q355": 355.0,
+    "Q460": 460.0,
+}
+
+
+@dataclass(frozen=True)
+class MaterialConfig:
+    """结构模型使用的钢材牌号与弹性模量配置。
+
+    主框架、可更换角钢和 FC-RSA 弹性梁段分别保留独立牌号，避免主框架材料
+    变化时错误缩放自复位连接或耗能角钢参数。
+    """
+
+    main_frame_steel_grade: str
+    replaceable_angle_steel_grade: str
+    edb_beam_segment_steel_grade: str
+    elastic_modulus_mpa: float
+
+    @property
+    def main_frame_yield_strength_mpa(self) -> float:
+        """返回主框架梁柱钢材的名义屈服强度。"""
+
+        return STEEL_GRADE_YIELD_STRENGTH_MPA[self.main_frame_steel_grade]
+
+    @property
+    def replaceable_angle_yield_strength_mpa(self) -> float:
+        """返回可更换角钢节点钢材的名义屈服强度。"""
+
+        return STEEL_GRADE_YIELD_STRENGTH_MPA[self.replaceable_angle_steel_grade]
+
+    @property
+    def edb_beam_segment_yield_strength_mpa(self) -> float:
+        """返回 FC-RSA 弹性梁段钢材的名义屈服强度。"""
+
+        return STEEL_GRADE_YIELD_STRENGTH_MPA[self.edb_beam_segment_steel_grade]
+
+    def as_dict(self) -> dict[str, str | float]:
+        """返回用于结果追踪和缓存签名的稳定材料参数字典。"""
+
+        return {
+            "main_frame_steel_grade": self.main_frame_steel_grade,
+            "main_frame_yield_strength_mpa": self.main_frame_yield_strength_mpa,
+            "replaceable_angle_steel_grade": self.replaceable_angle_steel_grade,
+            "replaceable_angle_yield_strength_mpa": self.replaceable_angle_yield_strength_mpa,
+            "edb_beam_segment_steel_grade": self.edb_beam_segment_steel_grade,
+            "edb_beam_segment_yield_strength_mpa": self.edb_beam_segment_yield_strength_mpa,
+            "elastic_modulus_mpa": self.elastic_modulus_mpa,
+        }
+
+    @property
+    def signature(self) -> str:
+        """返回适合写入 IDA 和损失结果的简洁材料签名。"""
+
+        return (
+            f"main-{self.main_frame_steel_grade}_"
+            f"angle-{self.replaceable_angle_steel_grade}_"
+            f"edb-{self.edb_beam_segment_steel_grade}_"
+            f"E-{self.elastic_modulus_mpa:g}"
+        )
+
+
+def default_material_config() -> MaterialConfig:
+    """返回项目默认的 Q235 主框架材料配置。"""
+
+    return MaterialConfig(
+        main_frame_steel_grade="Q235",
+        replaceable_angle_steel_grade="Q235",
+        edb_beam_segment_steel_grade="Q355",
+        elastic_modulus_mpa=200000.0,
+    )
 
 
 @dataclass(frozen=True)
@@ -71,7 +143,8 @@ class CustomAngleConfig:
     edp_types: list[str]
     demand_type: str
     demand_unit: str
-    limit_states: list[float]
+    limit_states: list[float] | None
+    limit_state_strain_multipliers: list[float]
     beta: float
     base_cost_usd: list[float]
     base_time_days: list[float]
@@ -123,6 +196,8 @@ class StudyConfig:
     model_variant:
         OpenSeesPy 模型版本。``imk`` 仅将普通 MRF 梁端替换为 IMK 节点，
         Angle-MRF 仍保留原始角钢节点铰；``original`` 使用两个体系的原始模型。
+    materials:
+        主框架、可更换角钢和 FC-RSA 弹性梁段的钢材牌号与弹性模量。
     levels:
         设计地震水准名称，用于危险性锚点或可选三水准分析。
     ground_motion_dir:
@@ -152,6 +227,7 @@ class StudyConfig:
     story_heights_mm: list[float]
     systems: list[str]
     model_variant: str
+    materials: MaterialConfig
     levels: list[str]
     ground_motion_dir: str
     ida_ground_motion_source: str
@@ -206,6 +282,16 @@ def _parse_positive_float_list(value: object, field_name: str) -> list[float]:
     return parsed
 
 
+def _parse_steel_grade(value: object, field_name: str) -> str:
+    """解析并校验配置中的钢材牌号。"""
+
+    grade = str(value).strip().upper()
+    if grade not in STEEL_GRADE_YIELD_STRENGTH_MPA:
+        allowed = ", ".join(STEEL_GRADE_YIELD_STRENGTH_MPA)
+        raise ValueError(f"{field_name} 必须为以下牌号之一：{allowed}。")
+    return grade
+
+
 def load_config(path: Path) -> StudyConfig:
     """从 JSON 文件读取研究配置。
 
@@ -236,19 +322,37 @@ def load_config(path: Path) -> StudyConfig:
         mrf_two_side_connections_per_frame=float(component_raw.get("mrf_two_side_connections_per_frame", 3.0)),
     )
     angle_raw = raw.get("custom_angle", {})
+    angle_limit_states_raw = angle_raw.get("limit_states")
     custom_angle = CustomAngleConfig(
         component_id=str(angle_raw.get("component_id", "CUSTOM.REPLACEABLE_ANGLE")),
         hinge_positions_per_frame=float(angle_raw.get("hinge_positions_per_frame", 8.0)),
         edp_types=[str(v) for v in angle_raw.get("edp_types", [f"PRA{i}" for i in range(1, 9)])],
         demand_type=str(angle_raw.get("demand_type", "Peak Link Rotation Angle")),
         demand_unit=str(angle_raw.get("demand_unit", "rad")),
-        limit_states=[float(v) for v in angle_raw.get("limit_states", [0.006, 0.015, 0.035])],
+        limit_states=(
+            None
+            if angle_limit_states_raw is None
+            else [float(v) for v in angle_limit_states_raw]
+        ),
+        limit_state_strain_multipliers=[
+            float(v)
+            for v in angle_raw.get("limit_state_strain_multipliers", [3.0, 6.5, 15.0])
+        ],
         beta=float(angle_raw.get("beta", 0.40)),
         base_cost_usd=[float(v) for v in angle_raw.get("base_cost_usd", [250.0, 1000.0, 1800.0])],
         base_time_days=[float(v) for v in angle_raw.get("base_time_days", [0.15, 0.50, 1.00])],
         cost_beta=float(angle_raw.get("cost_beta", 0.30)),
         time_beta=float(angle_raw.get("time_beta", 0.40)),
     )
+    angle_threshold_source = (
+        custom_angle.limit_states
+        if custom_angle.limit_states is not None
+        else custom_angle.limit_state_strain_multipliers
+    )
+    if len(angle_threshold_source) != 3 or any(value <= 0.0 for value in angle_threshold_source):
+        raise ValueError("custom_angle 必须定义三个正数损伤状态阈值或应变倍数。")
+    if not angle_threshold_source[0] < angle_threshold_source[1] < angle_threshold_source[2]:
+        raise ValueError("custom_angle 的损伤状态阈值或应变倍数必须严格递增。")
     loss_raw = raw["loss"]
     loss_config = LossConfig(
         collapse_drift_ratio=float(loss_raw["collapse_drift_ratio"]),
@@ -283,11 +387,30 @@ def load_config(path: Path) -> StudyConfig:
         scale=str(loss_grid_raw.get("scale", "log")),
         max_sa_g=float(loss_grid_raw.get("max_sa_g", 1.5)),
     )
+    materials_raw = raw.get("materials", {})
+    materials = MaterialConfig(
+        main_frame_steel_grade=_parse_steel_grade(
+            materials_raw.get("main_frame_steel_grade", "Q235"),
+            "materials.main_frame_steel_grade",
+        ),
+        replaceable_angle_steel_grade=_parse_steel_grade(
+            materials_raw.get("replaceable_angle_steel_grade", "Q235"),
+            "materials.replaceable_angle_steel_grade",
+        ),
+        edb_beam_segment_steel_grade=_parse_steel_grade(
+            materials_raw.get("edb_beam_segment_steel_grade", "Q355"),
+            "materials.edb_beam_segment_steel_grade",
+        ),
+        elastic_modulus_mpa=float(materials_raw.get("elastic_modulus_mpa", 200000.0)),
+    )
+    if materials.elastic_modulus_mpa <= 0.0:
+        raise ValueError("materials.elastic_modulus_mpa 必须为正数。")
     return StudyConfig(
         num_stories=int(raw["num_stories"]),
         story_heights_mm=[float(v) for v in raw["story_heights_mm"]],
         systems=list(raw["systems"]),
         model_variant=model_variant,
+        materials=materials,
         levels=list(raw["levels"]),
         ground_motion_dir=str(raw["ground_motion_dir"]),
         ida_ground_motion_source=str(raw.get("ida_ground_motion_source", "project_sle")),

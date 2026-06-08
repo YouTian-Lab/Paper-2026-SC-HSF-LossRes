@@ -33,7 +33,7 @@ def run_period_check(config: StudyConfig, output_path: Path) -> pd.DataFrame:
     for system in config.systems:
         ops.wipe()
         model, common = _load_modules(system, config.model_variant)
-        model.build_model()
+        model.build_model(config.materials)
         if system == "angle_mrf":
             common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
             gravity = ("Penalty", "UmfPack")
@@ -54,6 +54,8 @@ def run_period_check(config: StudyConfig, output_path: Path) -> pd.DataFrame:
                 "T1_s": periods[0],
                 "T2_s": periods[1],
                 "T3_s": periods[2],
+                **config.materials.as_dict(),
+                "material_config_signature": config.materials.signature,
                 "zhang_T1_s": 1.44 if system == "angle_mrf" else None,
                 "zhang_T2_s": 0.46 if system == "angle_mrf" else None,
                 "T1_error_vs_zhang_pct": (periods[0] / 1.44 - 1.0) * 100.0 if system == "angle_mrf" else None,

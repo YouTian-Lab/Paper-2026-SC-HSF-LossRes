@@ -21,6 +21,7 @@ from .components import (
     component_inventory,
     custom_angle_component_id,
     custom_angle_component_ids,
+    custom_angle_limit_states,
     custom_angle_components_for_mdof,
     mrf_imk_node_component_ids,
     mrf_imk_node_components_for_mdof,
@@ -242,7 +243,7 @@ class ProjectPelicunLossAssessment(PelicunLossAssessment):
 def loss_result_schema_version(config: StudyConfig) -> str:
     """返回当前模型版本对应的损失结果 schema。"""
 
-    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_cost_time_irrep_imk_direct_ds_avg_node_hazus_repl_v12"
+    return f"custom_angle_sc_outer_mrf_imk_rotation_ida2d_bidir_auto_t1_common_lambda_interp_{config.model_variant}_material_config_cost_time_irrep_imk_direct_ds_avg_node_hazus_repl_v13"
 
 
 def _custom_angle_edp_types_for_system(config: StudyConfig, system: str) -> tuple[str, ...]:
@@ -279,6 +280,8 @@ def _loss_config_signature(config: StudyConfig) -> str:
 
     payload = {
         "model_variant": config.model_variant,
+        "materials": config.materials.as_dict(),
+        "material_config_signature": config.materials.signature,
         "mdofmodel_version": installed_package_version("MDOFModel"),
         "ida_period_policy": "MDOFModelAutoT1",
         "ida_analysis_delta_t": config.ida_analysis_delta_t,
@@ -325,14 +328,16 @@ def _loss_config_signature(config: StudyConfig) -> str:
             "edp_types": config.custom_angle.edp_types,
             "demand_type": config.custom_angle.demand_type,
             "demand_unit": config.custom_angle.demand_unit,
-            "limit_states": config.custom_angle.limit_states,
+            "limit_states": custom_angle_limit_states(config),
+            "limit_states_explicit": config.custom_angle.limit_states,
+            "limit_state_strain_multipliers": config.custom_angle.limit_state_strain_multipliers,
             "beta": config.custom_angle.beta,
             "base_cost_usd": config.custom_angle.base_cost_usd,
             "base_time_days": config.custom_angle.base_time_days,
             "cost_beta": config.custom_angle.cost_beta,
             "time_beta": config.custom_angle.time_beta,
         },
-    "mrf_imk_rotation_nodes": {
+        "mrf_imk_rotation_nodes": {
             "component_id": MRF_IMK_NODE_COMPONENT_ID,
             "limit_states_by_edp": mrf_imk_direct_rotation_limit_states_by_edp(config),
             "limit_state_definition": "DS1=theta_y; DS2=theta_y+0.5theta_p; DS3=theta_y+theta_p",

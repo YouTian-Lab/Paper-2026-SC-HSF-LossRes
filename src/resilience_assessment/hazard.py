@@ -47,12 +47,17 @@ def _system_periods(config: StudyConfig) -> pd.DataFrame:
     if not periods_path.exists():
         raise FileNotFoundError("缺少 results/model_periods.csv，无法进行规范谱危险性分析。")
     periods = pd.read_csv(periods_path)
-    required = {"system", "T1_s"}
+    required = {"system", "T1_s", "material_config_signature"}
     if periods.empty or not required.issubset(periods.columns):
-        raise ValueError("model_periods.csv 必须包含 system 和 T1_s 列。")
-    periods = periods[periods["system"].astype(str).isin(config.systems)].copy()
+        raise ValueError("model_periods.csv 必须包含 system、T1_s 和材料配置签名列。")
+    periods = periods[
+        (periods["system"].astype(str).isin(config.systems))
+        & (periods["material_config_signature"].astype(str) == config.materials.signature)
+    ].copy()
     if periods.empty:
-        raise ValueError("model_periods.csv 中没有当前配置体系对应的周期结果。")
+        raise ValueError("model_periods.csv 中没有当前体系和材料配置对应的周期结果。")
+    if set(periods["system"].astype(str)) != set(config.systems):
+        raise ValueError("model_periods.csv 未完整覆盖当前体系和材料配置。")
     return periods.loc[:, ["system", "T1_s"]]
 
 

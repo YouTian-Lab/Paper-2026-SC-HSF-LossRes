@@ -97,7 +97,7 @@ def run_single_motion(
         "message": "",
     }
     try:
-        model.build_model()
+        model.build_model(config.materials)
         if system == "angle_mrf":
             common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
             gravity_handler, system_name, modes = "Penalty", "UmfPack", 3

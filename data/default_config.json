@@ -13,6 +13,12 @@
     "model_SC_angle_mrf"
   ],
   "model_variant": "imk",
+  "materials": {
+    "main_frame_steel_grade": "Q460",
+    "replaceable_angle_steel_grade": "Q235",
+    "edb_beam_segment_steel_grade": "Q355",
+    "elastic_modulus_mpa": 200000.0
+  },
   "levels": [
     "SLE",
     "DBE",
@@ -96,10 +102,11 @@
     ],
     "demand_type": "Peak Link Rotation Angle",
     "demand_unit": "rad",
-    "limit_states": [
-      0.006,
-      0.015,
-      0.035
+    "limit_states": null,
+    "limit_state_strain_multipliers": [
+      3.0,
+      6.5,
+      15.0
     ],
     "beta": 0.4,
     "base_cost_usd": [

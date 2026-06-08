@@ -12,11 +12,10 @@ from functools import lru_cache
 
 import openseespy.opensees as ops
 
+from ..config import MaterialConfig, default_material_config
 from .imk import build_imk_zero_length_hinge, generate_steel_w_imk_parameters, imk_damage_rotation_limit_states
 from .opensees_common import (
     BEAM_TRANSF_TAG,
-    ES,
-    FY,
     X_COORDS,
     Y_COORDS,
     beam_dimensions_for_story,
@@ -54,7 +53,12 @@ def _elastic_beam_properties(story: int) -> tuple[float, float]:
 
 
 @lru_cache(maxsize=None)
-def _cached_beam_imk_params(story: int, bay: int) -> tuple[tuple[str, float], ...]:
+def _cached_beam_imk_params(
+    story: int,
+    bay: int,
+    yield_stress_mpa: float,
+    elastic_modulus_mpa: float,
+) -> tuple[tuple[str, float], ...]:
     """缓存每层每跨的普通梁端 IMK 参数，避免 IDA 中重复调用 osmg 回归。"""
 
     d, bf, tf, tw = beam_dimensions_for_story(story)
@@ -63,22 +67,39 @@ def _cached_beam_imk_params(story: int, bay: int) -> tuple[tuple[str, float], ..
         bf=bf,
         tf=tf,
         tw=tw,
-        yield_stress_mpa=FY,
+        yield_stress_mpa=yield_stress_mpa,
         element_length_mm=_bay_length(bay),
         section_name=f"WBeamS{story}B{bay}",
+        elastic_modulus_mpa=elastic_modulus_mpa,
         n_parameter=IMK_STIFFNESS_MODIFIER,
         warn=False,
     )
     return tuple(sorted((key, float(value)) for key, value in params.items()))
 
 
-def _beam_imk_params(story: int, bay: int) -> dict[str, float]:
+def _beam_imk_params(
+    story: int,
+    bay: int,
+    materials: MaterialConfig | None = None,
+) -> dict[str, float]:
     """返回普通钢梁端节点 IMK 参数副本。"""
 
-    return dict(_cached_beam_imk_params(story, bay))
+    materials = materials or default_material_config()
+    return dict(
+        _cached_beam_imk_params(
+            story,
+            bay,
+            materials.main_frame_yield_strength_mpa,
+            materials.elastic_modulus_mpa,
+        )
+    )
 
 
-def beam_imk_damage_rotation_limit_states(story: int, bay: int) -> tuple[float, float, float]:
+def beam_imk_damage_rotation_limit_states(
+    story: int,
+    bay: int,
+    materials: MaterialConfig | None = None,
+) -> tuple[float, float, float]:
     """返回指定楼层、跨号的普通 MRF IMK 梁端节点转角损伤阈值。
 
     阈值由梁端 IMK 骨架参数直接计算，供损失评估中的
@@ -86,19 +107,35 @@ def beam_imk_damage_rotation_limit_states(story: int, bay: int) -> tuple[float, 
     参数，因此同一 ``story-bay`` 的左右端阈值相同。
     """
 
-    return imk_damage_rotation_limit_states(_beam_imk_params(story, bay))
+    return imk_damage_rotation_limit_states(_beam_imk_params(story, bay, materials))
 
 
-def _create_elastic_beam(ele_tag: int, node_i: int, node_j: int, story: int) -> None:
+def _create_elastic_beam(
+    ele_tag: int,
+    node_i: int,
+    node_j: int,
+    story: int,
+    materials: MaterialConfig,
+) -> None:
     """建立中部弹性梁段。"""
 
     area, ix = _elastic_beam_properties(story)
-    ops.element("elasticBeamColumn", ele_tag, node_i, node_j, area, ES, ix, BEAM_TRANSF_TAG)
+    ops.element(
+        "elasticBeamColumn",
+        ele_tag,
+        node_i,
+        node_j,
+        area,
+        materials.elastic_modulus_mpa,
+        ix,
+        BEAM_TRANSF_TAG,
+    )
 
 
-def create_mrf_imk_beams() -> None:
+def create_mrf_imk_beams(materials: MaterialConfig | None = None) -> None:
     """建立普通 MRF 的 IMK 梁端节点和中部弹性梁段。"""
 
+    materials = materials or default_material_config()
     for story in range(1, 7):
         y = Y_COORDS[story]
         for bay in range(1, 5):
@@ -109,7 +146,7 @@ def create_mrf_imk_beams() -> None:
             ops.node(node_beam_l, X_COORDS[bay - 1], y)
             ops.node(node_beam_r, X_COORDS[bay], y)
 
-            params = _beam_imk_params(story, bay)
+            params = _beam_imk_params(story, bay, materials)
             ele_hinge_l = MRF_BEAM_HINGE_ELE_BASE + story * 100 + bay * 10 + 1
             ele_hinge_r = MRF_BEAM_HINGE_ELE_BASE + story * 100 + bay * 10 + 2
             mat_hinge_l = MRF_BEAM_HINGE_MAT_BASE + story * 100 + bay * 10 + 1
@@ -130,4 +167,10 @@ def create_mrf_imk_beams() -> None:
                 imk_params=params,
                 translational_stiffness=IMK_TRANSLATIONAL_STIFFNESS,
             )
-            _create_elastic_beam(ELASTIC_BEAM_ELE_BASE + story * 100 + bay, node_beam_l, node_beam_r, story)
+            _create_elastic_beam(
+                ELASTIC_BEAM_ELE_BASE + story * 100 + bay,
+                node_beam_l,
+                node_beam_r,
+                story,
+                materials,
+            )

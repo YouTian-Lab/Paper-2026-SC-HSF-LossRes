@@ -47,6 +47,22 @@ def _filter_current_systems(config: StudyConfig, frame: pd.DataFrame) -> pd.Data
     return frame[frame["system"].astype(str).isin(config.systems)].copy()
 
 
+def _period_results_are_current(config: StudyConfig, periods_path: Path) -> bool:
+    """检查周期结果是否覆盖当前体系并采用当前材料配置。"""
+
+    if not periods_path.exists():
+        return False
+    periods = pd.read_csv(periods_path)
+    required = {"system", "material_config_signature"}
+    if periods.empty or not required.issubset(periods.columns):
+        return False
+    current = periods[
+        (periods["system"].astype(str).isin(config.systems))
+        & (periods["material_config_signature"].astype(str) == config.materials.signature)
+    ]
+    return set(current["system"].astype(str)) == set(config.systems)
+
+
 def load_default_config() -> StudyConfig:
     """读取默认研究配置，并创建项目运行所需目录。"""
 
@@ -131,8 +147,8 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
     root = project_root()
     ida_path = root / "results" / "ida_results.csv"
     periods_path = root / "results" / "model_periods.csv"
-    if not periods_path.exists():
-        _stage("IDA 前未找到周期结果，先运行模型校核")
+    if not _period_results_are_current(config, periods_path):
+        _stage("IDA 前周期结果缺失或材料配置已变化，先运行模型校核")
         check_models(config)
 
     if not force_recompute and ida_results_are_complete(config, ida_path):
@@ -187,8 +203,8 @@ def run_hazard_stage(config: StudyConfig) -> pd.DataFrame:
 
     root = project_root()
     periods_path = root / "results" / "model_periods.csv"
-    if not periods_path.exists():
-        _stage("危险性分析前未找到周期结果，先运行模型校核")
+    if not _period_results_are_current(config, periods_path):
+        _stage("危险性分析前周期结果缺失或材料配置已变化，先运行模型校核")
         check_models(config)
     _stage(
         "危险性分析：按中国规范谱计算各体系自周期 Sa 锚点，"

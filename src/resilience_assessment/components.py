@@ -63,6 +63,32 @@ def custom_angle_component_ids(config: StudyConfig) -> tuple[str, ...]:
     return tuple(f"{component_id}.{edp_type}" for edp_type in angle_rotation_edp_types(config))
 
 
+def custom_angle_limit_states(config: StudyConfig) -> tuple[float, ...]:
+    """返回自定义角钢节点铰的 DS1--DS3 转角阈值。
+
+    若配置显式给出 ``custom_angle.limit_states``，则优先使用该组试验或研究值；
+    否则按角钢屈服应变和配置中的应变倍数自动计算。
+    """
+
+    explicit = config.custom_angle.limit_states
+    if explicit is not None:
+        values = tuple(float(value) for value in explicit)
+    else:
+        yield_strain = (
+            config.materials.replaceable_angle_yield_strength_mpa
+            / config.materials.elastic_modulus_mpa
+        )
+        values = tuple(
+            float(multiplier) * yield_strain
+            for multiplier in config.custom_angle.limit_state_strain_multipliers
+        )
+    if len(values) != 3 or any(value <= 0.0 for value in values):
+        raise ValueError("自定义角钢节点必须定义三个正数损伤状态转角阈值。")
+    if not values[0] < values[1] < values[2]:
+        raise ValueError("自定义角钢节点损伤状态转角阈值必须满足 DS1 < DS2 < DS3。")
+    return values
+
+
 def _component_id_for_edp_type(config: StudyConfig, edp_type: str) -> str:
     """返回指定角钢 EDP 对应的位置化构件 ID。"""
 
@@ -201,7 +227,7 @@ def mrf_imk_direct_rotation_limit_states_by_edp(config: StudyConfig) -> dict[str
     }
     for story in range(1, config.num_stories + 1):
         for bay in range(1, int(config.components.bay_count_per_frame) + 1):
-            thresholds = beam_imk_damage_rotation_limit_states(story, bay)
+            thresholds = beam_imk_damage_rotation_limit_states(story, bay, config.materials)
             base_edp_limit_states[f"PRA{2 * bay - 1}"].append(thresholds)
             base_edp_limit_states[f"PRA{2 * bay}"].append(thresholds)
 
@@ -502,7 +528,7 @@ def custom_angle_model(
         edp_type=edp_type or angle.edp_types[0],
         demand_type=angle.demand_type,
         demand_unit=angle.demand_unit,
-        limit_states=tuple(float(value) for value in angle.limit_states),
+        limit_states=custom_angle_limit_states(config),
         beta=float(angle.beta),
         base_cost_usd=tuple(angle_cost_factor * float(value) for value in angle.base_cost_usd),
         base_time_days=tuple(angle_time_factor * float(value) for value in angle.base_time_days),

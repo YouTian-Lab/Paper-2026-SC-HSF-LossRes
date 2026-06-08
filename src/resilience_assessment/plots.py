@@ -21,7 +21,7 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
 
-from .components import mrf_imk_direct_rotation_limit_state_summary
+from .components import custom_angle_limit_states, mrf_imk_direct_rotation_limit_state_summary
 from .config import StudyConfig
 from .hazus import hazus_replacement_parameters
 from .ida import (
@@ -181,69 +181,88 @@ LEGACY_FIGURE_NAMES = {
     "29_story_repair_cost_breakdown_mrf.pdf",
     "31_story_repair_cost_breakdown_model_SC_angle_mrf.pdf",
 }
-ZH_FONT_FAMILIES = ["SimSun", "STSong", "Microsoft YaHei", "Times New Roman", "DejaVu Serif"]
+# SVG 使用 Times New Roman 显示英文、数字和公式；缺少的中文字形回退到宋体。
+ZH_FONT_FAMILIES = ["Times New Roman", "SimSun"]
 ZH_REQUIRED_FONTS = ("Times New Roman", "SimSun")
 _ZH_FONT_WARNING_EMITTED = False
 ZH_EXACT_TEXT = {
-    "Conventional MRF": "Conventional MRF",
-    "Replaceable-angle MRF": "Replaceable-angle MRF",
-    "SC angle": "SC angle",
-    "MRF": "MRF",
-    "Angle MRF": "Angle MRF",
-    "IMK beam hinge": "IMK beam hinge",
-    "Replaceable-angle hinge": "Replaceable-angle hinge",
-    "SC complete node": "SC complete node",
-    "Probability": "Probability",
-    "Cumulative probability": "Cumulative probability",
-    "Annual frequency of exceedance": "Annual frequency of exceedance",
-    "Mean repair cost (kUSD)": "Mean repair cost (kUSD)",
-    "Mean sequential repair time (days)": "Mean sequential repair time (days)",
-    "Mean annual loss (kUSD)": "Mean annual loss (kUSD)",
-    "Mean annual loss contribution (kUSD/year)": "Mean annual loss contribution (kUSD/year)",
-    "Repair cost threshold (kUSD)": "Repair cost threshold (kUSD)",
-    "Repair time threshold (days)": "Repair time threshold (days)",
-    "Post-earthquake time (days)": "Post-earthquake time (days)",
-    "Recovery fraction": "Recovery fraction",
-    "Resilience index": "Resilience index",
-    "Structural repair": "Structural repair",
-    "Nonstructural repair": "Nonstructural repair",
-    "Collapse replacement": "Collapse replacement",
-    "Irreparable replacement": "Irreparable replacement",
-    "Structural components": "Structural components",
-    "Nonstructural components": "Nonstructural components",
-    "Collapse probability": "Collapse probability",
-    "Irreparable probability": "Irreparable probability",
-    "No IDA data": "No IDA data",
-    "No loss data": "No loss data",
-    "No repair cost data": "No repair cost data",
-    "No component data": "No component data",
+    "Conventional MRF": "普通钢框架",
+    "Replaceable-angle MRF": "可更换耗能角钢框架",
+    "SC angle": "自复位角钢框架",
+    "MRF": "普通钢框架",
+    "Angle MRF": "角钢框架",
+    "IMK beam hinge": "IMK 梁端铰",
+    "Replaceable-angle hinge": "可更换角钢节点铰",
+    "SC complete node": "自复位完整节点",
+    "Probability": "概率",
+    "Cumulative probability": "累积概率",
+    "Annual frequency of exceedance": "年均超越频率",
+    "Mean repair cost (kUSD)": "平均维修费用（千美元）",
+    "Mean sequential repair time (days)": "平均顺序维修时间（天）",
+    "Mean annual loss (kUSD)": "平均年损失（千美元）",
+    "Mean annual loss contribution (kUSD/year)": "平均年损失贡献（千美元/年）",
+    "Mean component repair cost (kUSD)": "构件平均维修费用（千美元）",
+    "Repair cost (kUSD)": "维修费用（千美元）",
+    "Repair time (days)": "维修时间（天）",
+    "Repair cost threshold (kUSD)": "维修费用阈值（千美元）",
+    "Repair time threshold (days)": "维修时间阈值（天）",
+    "Post-earthquake time (days)": "震后时间（天）",
+    "Recovery fraction": "功能恢复比例",
+    "Resilience index": "韧性指数",
+    "Structural repair": "结构构件维修",
+    "Nonstructural repair": "非结构构件维修",
+    "Collapse replacement": "倒塌重建",
+    "Irreparable replacement": "不可修复重建",
+    "Structural components": "结构构件",
+    "Nonstructural components": "非结构构件",
+    "Structural": "结构构件",
+    "Nonstructural": "非结构构件",
+    "Collapse probability": "倒塌概率",
+    "Irreparable probability": "不可修复概率",
+    "Collapse CDF": "倒塌概率曲线",
+    "Irreparable CDF": "不可修复概率曲线",
+    "Component": "构件",
+    "Story": "楼层",
+    "Rotation (rad)": "转角（rad）",
+    "Peak rotation (rad)": "峰值转角（rad）",
+    "Peak interstory drift ratio (%)": "峰值层间位移角（%）",
+    "Return period (years)": "重现期（年）",
+    "Roof displacement (mm)": "屋顶位移（mm）",
+    "Base shear (kN)": "基底剪力（kN）",
+    "First-story drift ratio (%)": "首层层间位移角（%）",
+    "First-story shear (kN)": "首层剪力（kN）",
+    "Moment (kN-m)": "弯矩（kN·m）",
+    "Roof response": "屋顶响应",
+    "First-story response": "首层响应",
+    "Loss target Sa": "损失分析目标 Sa",
+    "No IDA data": "无 IDA 数据",
+    "No loss data": "无损失数据",
+    "No repair cost data": "无维修费用数据",
+    "No component data": "无构件数据",
     "$S_a(T_1)$ (g)": "$S_a(T_1)$ (g)",
 }
 ZH_REPLACEMENTS = (
-    ("Conventional MRF", "Conventional MRF"),
-    ("Replaceable-angle MRF", "Replaceable-angle MRF"),
-    ("SC angle", "SC angle"),
-    ("Angle MRF", "Angle MRF"),
-    ("Structural repair", "Structural repair"),
-    ("Nonstructural repair", "Nonstructural repair"),
-    ("Collapse replacement", "Collapse replacement"),
-    ("Irreparable replacement", "Irreparable replacement"),
-    ("Structural components", "Structural components"),
-    ("Nonstructural components", "Nonstructural components"),
-    ("Collapse probability", "Collapse probability"),
-    ("Irreparable probability", "Irreparable probability"),
-    ("Mean component repair cost", "Mean component repair cost"),
-    ("Mean repair cost", "Mean repair cost"),
-    ("Mean sequential repair time", "Mean sequential repair time"),
-    ("Mean annual loss contribution", "Mean annual loss contribution"),
-    ("Repair cost", "Repair cost"),
-    ("Repair time", "Repair time"),
-    ("Annual loss", "Annual loss"),
-    ("Target", "Target"),
-    ("target", "target"),
-    ("analyzed IM", "analyzed IM"),
-    ("Bar order:", "Bar order:"),
-    ("Irreparable RIDR limit =", "Irreparable RIDR limit ="),
+    ("Replaceable-angle MRF", "可更换耗能角钢框架"),
+    ("Conventional MRF", "普通钢框架"),
+    ("SC angle", "自复位角钢框架"),
+    ("Angle MRF", "角钢框架"),
+    ("PRA rotation demand", "PRA 转角需求"),
+    ("story rotation demand", "楼层转角需求"),
+    ("Irreparable RIDR limit =", "不可修复残余层间位移角限值 ="),
+    ("Irreparable replacement", "不可修复重建"),
+    ("Collapse replacement", "倒塌重建"),
+    ("Nonstructural components", "非结构构件"),
+    ("Structural components", "结构构件"),
+    ("Nonstructural repair", "非结构构件维修"),
+    ("Structural repair", "结构构件维修"),
+    ("irreparable", "不可修复"),
+    ("collapse", "倒塌"),
+    ("Bar order by IM:", "柱状图顺序（按 IM）："),
+    ("Bar order:", "柱状图顺序："),
+    ("Loss target Sa", "损失分析目标 Sa"),
+    ("analyzed IM", "已分析 IM"),
+    ("Target", "目标"),
+    ("target", "目标"),
 )
 
 def _mix_color(hex_color: str, target: str, fraction: float) -> str:
@@ -414,7 +433,11 @@ def _warn_missing_zh_fonts_once() -> None:
 
 
 def _translate_to_zh(text: str) -> str:
-    """?"""
+    """把 SVG 中的英文图表文字翻译为中文。
+
+    构件编号、PRA 和 DS 等专业代号保持不变；动态生成的楼层、重现期、
+    地震水准和体系概率标签通过正则表达式翻译。
+    """
 
     if not text:
         return text
@@ -422,11 +445,29 @@ def _translate_to_zh(text: str) -> str:
     translated = ZH_EXACT_TEXT.get(text)
     if translated is not None:
         return translated
+    for source, target in ZH_REPLACEMENTS:
+        text = text.replace(source, target)
+    text = re.sub(r"^Story\s+(\d+)$", r"第 \1 层", text)
+    text = re.sub(r"^(\d+)-year$", r"\1 年", text)
+    text = re.sub(r"^Angle\s+(PRA\d+)$", r"角钢 \1", text)
+    text = re.sub(r"^MRF\s+不可修复$", "普通钢框架 不可修复", text)
+    text = re.sub(r"^MRF\s+倒塌$", "普通钢框架 倒塌", text)
+    text = re.sub(r"(?<![A-Z0-9_.])MRF(?![A-Z0-9_.])", "普通钢框架", text)
+    text = re.sub(r"^SLE,\s*IM\s*=", "小震，IM =", text)
+    text = re.sub(r"^DBE,\s*IM\s*=", "中震，IM =", text)
+    text = re.sub(r"^MCE,\s*IM\s*=", "大震，IM =", text)
+    text = re.sub(r"SLE\s*\((\d+)-year\)", r"小震（\1 年）", text)
+    text = re.sub(r"DBE\s*\((\d+)-year\)", r"中震（\1 年）", text)
+    text = re.sub(r"MCE\s*\((\d+)-year\)", r"大震（\1 年）", text)
     return text
 
 
 def _apply_chinese_text(fig: plt.Figure) -> None:
-    """ SVG ?"""
+    """为 SVG 文本设置中英文字体回退顺序。
+
+    Times New Roman 位于字体列表首位，用于英文与数字；中文字形由宋体回退提供。
+    该函数仅在 PDF 保存完成后调用，因此不会改变 PDF 图件的字体。
+    """
 
     for text_obj in fig.findobj(match=Text):
         text_obj.set_text(_translate_to_zh(text_obj.get_text()))
@@ -464,6 +505,35 @@ def _chinese_svg_path(path: Path) -> Path:
     return path.with_name(f"{path.stem}_zh.svg")
 
 
+def _enforce_svg_font_families(path: Path) -> None:
+    """统一 SVG 内所有文本的中英文字体回退顺序。
+
+    PDF 会先按项目原有样式保存。随后生成 SVG 时，普通文本使用
+    ``Times New Roman, SimSun`` 字体链。英文字形由 Times New Roman
+    提供，中文字形自动回退到宋体；该步骤不修改 PDF。
+    """
+
+    svg = path.read_text(encoding="utf-8")
+    svg = re.sub(
+        r"font-family:\s*[^;\"]+",
+        "font-family: 'Times New Roman', 'SimSun'",
+        svg,
+    )
+
+    # 部分分类刻度文字在 SVG 渲染阶段才生成，需要在保存后再次翻译文本节点。
+    def translate_svg_node(match: re.Match[str]) -> str:
+        tag, attributes, content = match.groups()
+        translated = _translate_to_zh(content)
+        return f"<{tag}{attributes}>{translated}</{tag}>"
+
+    svg = re.sub(
+        r"<(text|tspan)([^>]*)>([^<]*)</\1>",
+        translate_svg_node,
+        svg,
+    )
+    path.write_text(svg, encoding="utf-8")
+
+
 def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_inches: str | None) -> None:
     """?PDF ?PowerPoint ?SVG ?"""
 
@@ -475,7 +545,10 @@ def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_i
         "font.family": ZH_FONT_FAMILIES,
         "font.serif": ZH_FONT_FAMILIES,
         "font.sans-serif": ZH_FONT_FAMILIES,
-        "mathtext.fontset": "stix",
+        "mathtext.fontset": "custom",
+        "mathtext.rm": "Times New Roman",
+        "mathtext.it": "Times New Roman:italic",
+        "mathtext.bf": "Times New Roman:bold",
         "svg.fonttype": "none",
         "axes.unicode_minus": False,
     }
@@ -486,6 +559,7 @@ def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_i
             except ValueError:
                 pass
         fig.savefig(zh_path, format="svg", bbox_inches=bbox_inches or "tight", pad_inches=0.025)
+    _enforce_svg_font_families(zh_path)
 
 
 def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None) -> None:
@@ -907,7 +981,7 @@ def _add_return_period_lines(
         ax.axvline(x_pos, color=color, linestyle=(0, (3, 3)), linewidth=0.75, alpha=0.70, zorder=0)
         ax.text(
             x_pos,
-            -0.10,
+            0.98,
             label,
             rotation=90,
             ha="center",
@@ -915,7 +989,7 @@ def _add_return_period_lines(
             fontsize=7,
             color=color,
             transform=ax.get_xaxis_transform(),
-            clip_on=False,
+            clip_on=True,
         )
     ax.set_ylim(0.0, y_top)
 
@@ -979,7 +1053,7 @@ def _bool_series(values: pd.Series) -> pd.Series:
 
 
 def _current_ida_rows_for_fragility(config: StudyConfig, ida: pd.DataFrame, system: str) -> pd.DataFrame:
-    """Doc."""
+    """筛选与当前模型、分析步长和材料配置一致的 IDA 行。"""
 
     system_ida = ida[ida["system"].astype(str) == system].copy()
     if system_ida.empty:
@@ -1004,13 +1078,19 @@ def _current_ida_rows_for_fragility(config: StudyConfig, ida: pd.DataFrame, syst
         ]
     else:
         system_ida = system_ida.iloc[0:0]
+    if "material_config_signature" in system_ida.columns:
+        system_ida = system_ida[
+            system_ida["material_config_signature"].astype(str) == config.materials.signature
+        ]
+    else:
+        system_ida = system_ida.iloc[0:0]
     return system_ida
 
 
 def _angle_limit_state_values(config: StudyConfig) -> list[float]:
     """Doc."""
 
-    return [float(value) for value in config.custom_angle.limit_states if np.isfinite(float(value))]
+    return [float(value) for value in custom_angle_limit_states(config) if np.isfinite(float(value))]
 
 
 def _rotation_limit_state_values(config: StudyConfig, system: str) -> list[float]:

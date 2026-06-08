@@ -59,6 +59,12 @@ $\theta_{j,DS}=\mathrm{median}_s\left(\theta_{j,s,DS}\right)$
 
 其中 $j$ 表示 5 个物理节点位置，$s$ 表示楼层。
 
+## 钢材牌号影响
+
+IMK 参数生成函数使用 `materials.main_frame_steel_grade` 对应的屈服强度，因此切换 Q235、Q355 或 Q460 后，屈服弯矩、$\theta_y$、$\theta_p$ 和最终损伤阈值会自动重新计算。
+
+降低屈服强度会降低首次屈服对应的 DS1 阈值，但 IMK 回归模型同时可能给出更大的预峰值塑性转角 $\theta_p$。因此，DS2 和 DS3 不应预设为随屈服强度单调降低，而应以当前 IMK 骨架参数的实际计算结果为准。
+
 ## 与 FEMA 后果函数的关系
 
 `CUSTOM.MRF_IMK_NODE.*` 仍然克隆 FEMA P-58 中以下钢梁柱节点构件的维修费用和维修工期后果函数：

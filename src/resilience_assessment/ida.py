@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ from MDOFModel.analysis import ReadRecord as mdof_read_record
 from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
 from .components import angle_rotation_edp_types, mrf_imk_rotation_edp_types, sc_angle_rotation_edp_types
-from .config import StudyConfig
+from .config import MaterialConfig, StudyConfig
 from .models import model_angle_mrf as model_angle_mrf_original
 from .models import model_SC_angle_mrf as model_sc_angle_mrf_original
 from .models import model_mrf as model_mrf_original, model_mrf_imk
@@ -147,6 +148,12 @@ def _row_matches_ida_period_policy(row: pd.Series) -> bool:
     return str(row.get("ida_period_policy", "")).strip() == IDA_PERIOD_POLICY
 
 
+def _row_matches_material_config(row: pd.Series, config: StudyConfig) -> bool:
+    """检查既有 IDA 行是否采用当前钢材牌号配置。"""
+
+    return str(row.get("material_config_signature", "")).strip() == config.materials.signature
+
+
 def _angle_rotation_positions(config: StudyConfig) -> tuple[tuple[str, int, int], ...]:
     """按配置返回角钢节点铰 EDP 与模型梁端位置的对应关系。"""
 
@@ -183,41 +190,41 @@ class PreparedRecord:
     seed_sa_g: float
 
 
-def _build_mrf_original_for_mdof() -> None:
+def _build_mrf_original_for_mdof(materials: MaterialConfig) -> None:
     """建立原始普通 MRF 模型，供 GeneralModelWrapper 反复调用。"""
 
-    model_mrf_original.build_model()
+    model_mrf_original.build_model(materials)
 
 
-def _build_angle_mrf_original_for_mdof() -> None:
+def _build_angle_mrf_original_for_mdof(materials: MaterialConfig) -> None:
     """建立原始角钢 MRF 模型，并补充 MDOFModel 自动重力分析需要的楼层质量。"""
 
-    model_angle_mrf_original.build_model()
+    model_angle_mrf_original.build_model(materials)
     opensees_common.assign_story_masses(master_y_mass=0.0, slave_y_mass=0.0)
 
 
-def _build_sc_angle_for_mdof() -> None:
+def _build_sc_angle_for_mdof(materials: MaterialConfig) -> None:
     """建立 SC angle 模型，供 GeneralModelWrapper 反复调用。"""
 
-    model_sc_angle_mrf_original.build_model()
+    model_sc_angle_mrf_original.build_model(materials)
 
 
-def _build_mrf_imk_for_mdof() -> None:
+def _build_mrf_imk_for_mdof(materials: MaterialConfig) -> None:
     """建立 IMK 普通 MRF 模型，供 GeneralModelWrapper 反复调用。"""
 
-    model_mrf_imk.build_model()
+    model_mrf_imk.build_model(materials)
 
 
 def _build_func_for_system(config: StudyConfig, system: str):
     """根据配置返回可 pickle 的顶层建模函数。"""
 
     if system == "angle_mrf":
-        return _build_angle_mrf_original_for_mdof
+        return partial(_build_angle_mrf_original_for_mdof, config.materials)
     if system == "model_SC_angle_mrf":
-        return _build_sc_angle_for_mdof
+        return partial(_build_sc_angle_for_mdof, config.materials)
     if config.model_variant == "original":
-        return _build_mrf_original_for_mdof
-    return _build_mrf_imk_for_mdof
+        return partial(_build_mrf_original_for_mdof, config.materials)
+    return partial(_build_mrf_imk_for_mdof, config.materials)
 
 
 def _angle_hinge_tags_by_edp(config: StudyConfig) -> tuple[tuple[str, tuple[int, ...]], ...]:
@@ -472,6 +479,7 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
         / "angle_frame_resilience"
         / "mdof_opensees"
         / effective_model_variant(config, system)
+        / config.materials.signature
         / system
     )
     if system == "angle_mrf":
@@ -827,6 +835,9 @@ def _normalize_mdof_ida(
     frame["ida_analysis_delta_t"] = _ida_analysis_delta_t_signature(config.ida_analysis_delta_t)
     frame["ida_period_policy"] = IDA_PERIOD_POLICY
     frame["period_ref_s"] = float(period_ref_s)
+    for key, value in config.materials.as_dict().items():
+        frame[key] = value
+    frame["material_config_signature"] = config.materials.signature
     frame["IM_g"] = frame["IM"].astype(float)
     frame["success"] = frame["Iffinish"].astype(bool)
     if _is_bidir_ida_frame(frame):
@@ -914,6 +925,8 @@ def _ida_raw_checkpoint_path(
         "schema": schema,
         "system": system,
         "period_policy": IDA_PERIOD_POLICY,
+        "materials": config.materials.as_dict(),
+        "material_config_signature": config.materials.signature,
         "model_t1_s": round(float(period_ref_s), 6),
         "analysis_delta_t": _ida_analysis_delta_t_signature(config.ida_analysis_delta_t),
         "im_values_g": [round(float(value), 8) for value in im_values_g],
@@ -986,6 +999,8 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     if not _row_matches_mdofmodel_version(row):
         return False
     if not _row_matches_ida_period_policy(row):
+        return False
+    if not _row_matches_material_config(row, config):
         return False
     edp_types = _rotation_edp_types_for_system(config, system)
     if not edp_types:
