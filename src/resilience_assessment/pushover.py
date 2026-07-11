@@ -36,7 +36,6 @@ from .models.opensees_common import (
 from .plots import (
     BASE_COLORS,
     DEFAULT_FIGURE_SIZE_IN,
-    WIDE_FIGURE_SIZE_IN,
     _chinese_svg_path,
     _darken,
     _lighten,
@@ -282,7 +281,7 @@ def _representative_imk_hysteresis(config: StudyConfig) -> pd.DataFrame:
         )
 
     response = _run_single_spring_protocol(define_spring)
-    response["model"] = "IMK beam hinge"
+    response["model"] = "IMK joints for MRF"
     return response
 
 
@@ -310,12 +309,12 @@ def _representative_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
         ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
 
     response = _run_single_spring_protocol(define_spring)
-    response["model"] = "Replaceable-angle hinge"
+    response["model"] = "Replaceable energy dissipation joints"
     return response
 
 
 def _representative_sc_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
-    """计算 SC angle 完整节点的多圈弯矩-转角滞回响应。"""
+    """计算 SC-HSF 自复位节点的多圈弯矩-转角滞回响应。"""
 
     story = HINGE_HYSTERESIS_STORY
 
@@ -359,7 +358,7 @@ def _representative_sc_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
         ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
 
     response = _run_single_spring_protocol(define_spring)
-    response["model"] = "SC complete node"
+    response["model"] = "Self-centering joints"
     return response
 
 
@@ -384,17 +383,30 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
     result_path.parent.mkdir(parents=True, exist_ok=True)
     hysteresis.to_csv(result_path, index=False)
 
-    _style()
-    width_scale = max(1.0, len(frames) / 2.0)
-    fig, axes = plt.subplots(1, len(frames), figsize=(WIDE_FIGURE_SIZE_IN[0] * width_scale, WIDE_FIGURE_SIZE_IN[1]), sharey=True)
-    if len(frames) == 1:
-        axes = np.asarray([axes])
+    # 旧版把多个节点本构放在一张组合图中；这里删除旧图并改为每个节点单独出图。
+    for name in ("hinge_hysteresis_moment_rotation.pdf", "7_hinge_hysteresis_moment_rotation.pdf"):
+        old_path = out / name
+        if old_path.exists():
+            old_path.unlink()
+        old_zh_path = out / f"{old_path.stem}_zh.svg"
+        if old_zh_path.exists():
+            old_zh_path.unlink()
     model_colors = {
-        "IMK beam hinge": _system_color("mrf"),
-        "Replaceable-angle hinge": _system_color("angle_mrf"),
-        "SC complete node": _system_color("model_SC_angle_mrf"),
+        "IMK joints for MRF": _system_color("mrf"),
+        "Replaceable energy dissipation joints": _system_color("angle_mrf"),
+        "Self-centering joints": _system_color("model_SC_angle_mrf"),
     }
-    for ax, (_, group) in zip(axes, hysteresis.groupby("model", sort=False)):
+    output_names = {
+        "IMK joints for MRF": "hinge_hysteresis_imk_beam_hinge.pdf",
+        "Replaceable energy dissipation joints": "hinge_hysteresis_replaceable_angle_hinge.pdf",
+        "Self-centering joints": "hinge_hysteresis_sc_complete_node.pdf",
+    }
+    # 三张独立节点滞回图使用共同纵坐标范围，保证自复位节点和另外两个节点可直接比较。
+    moment_abs_max = float(np.nanmax(np.abs(hysteresis["moment_kn_m"].to_numpy(dtype=float)))) if not hysteresis.empty else 0.0
+    moment_limit = moment_abs_max * 1.08 if moment_abs_max > 0.0 else 1.0
+    for _, group in hysteresis.groupby("model", sort=False):
+        _style()
+        fig, ax = plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
         model = str(group["model"].iloc[0])
         color = model_colors.get(model, BASE_COLORS["green"])
         ax.plot(group["rotation_rad"], group["moment_kn_m"], color=color, linewidth=1.05)
@@ -402,8 +414,9 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
         ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
         ax.set_title(model)
         ax.set_xlabel("Rotation (rad)")
-    axes[0].set_ylabel("Moment (kN-m)")
-    _save(fig, out / "7_hinge_hysteresis_moment_rotation.pdf")
+        ax.set_ylabel("Moment (kN-m)")
+        ax.set_ylim(-moment_limit, moment_limit)
+        _save(fig, out / output_names.get(model, f"hinge_hysteresis_{model.lower().replace(' ', '_')}.pdf"))
     return hysteresis
 
 
@@ -775,54 +788,55 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
 
     if pushover.empty:
         return
-    for name in ("5_cyclic_pushover_curve.pdf", "6_cyclic_pushover_curve.pdf"):
+    for name in (
+        "cyclic_pushover_curve.pdf",
+        "cyclic_pushover_curve_zh.svg",
+        "5_cyclic_pushover_curve.pdf",
+        "6_cyclic_pushover_curve.pdf",
+        "8_cyclic_pushover_curve.pdf",
+    ):
         old_path = out / name
         if old_path.exists():
             old_path.unlink()
-    _style()
-    fig, axes = plt.subplots(1, 2, figsize=WIDE_FIGURE_SIZE_IN, sharey=True)
-    for system, group in pushover.groupby("system"):
-        group = group.sort_values("step")
-        color = _system_color(system)
-        line_style = _system_line_style(system)
-        marker = _system_marker(system)
-        markevery = max(len(group) // 18, 1)
-        axes[0].plot(
-            group["roof_displacement_mm"],
-            group["base_shear_kN"],
-            color=color,
-            linewidth=1.25,
-            linestyle=line_style,
-            marker=marker,
-            markevery=markevery,
-            markeredgecolor=_darken(color, 0.45),
-            markeredgewidth=0.35,
-            label=_system_label(system),
-        )
-        axes[1].plot(
-            group["first_story_drift_ratio"] * 100.0,
-            group["first_story_shear_kN"],
-            color=color,
-            linewidth=1.25,
-            linestyle=line_style,
-            marker=marker,
-            markevery=markevery,
-            markeredgecolor=_darken(color, 0.45),
-            markeredgewidth=0.35,
-            label=_system_label(system),
-        )
-    for ax in axes:
+
+    def _draw_pushover_axis(ax: plt.Axes, data: pd.DataFrame, x_column: str, y_column: str, xlabel: str, ylabel: str) -> None:
+        """在单张图中绘制指定响应量的循环推覆曲线。"""
+
+        for system, group in data.groupby("system"):
+            group = group.sort_values("step")
+            color = _system_color(system)
+            line_style = _system_line_style(system)
+            marker = _system_marker(system)
+            markevery = max(len(group) // 18, 1)
+            ax.plot(
+                group[x_column],
+                group[y_column],
+                color=color,
+                linewidth=1.25,
+                linestyle=line_style,
+                marker=marker,
+                markevery=markevery,
+                markeredgecolor=_darken(color, 0.45),
+                markeredgewidth=0.35,
+                label=_system_label(system),
+            )
         ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
         ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
-    axes[0].set_title("Roof response")
-    axes[0].set_xlabel("Roof displacement (mm)")
-    axes[0].set_ylabel("Base shear (kN)")
-    axes[1].set_title("First-story response")
-    axes[1].set_xlabel("First-story drift ratio (%)")
-    axes[1].set_ylabel("First-story shear (kN)")
-    axes[0].legend(loc="best")
-    fig.subplots_adjust(left=0.08, right=0.98, bottom=0.17, top=0.88, wspace=0.16)
-    _save(fig, out / "8_cyclic_pushover_curve.pdf", tight_layout=False)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
+        ax.legend(loc="best")
+
+    _style()
+    fig, ax = plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
+    _draw_pushover_axis(ax, pushover, "roof_displacement_mm", "base_shear_kN", "Roof displacement (mm)", "Base shear (kN)")
+    _save(fig, out / "cyclic_pushover_roof_response.pdf")
+
+    pushover = pushover.copy()
+    pushover["first_story_drift_percent"] = pushover["first_story_drift_ratio"] * 100.0
+    _style()
+    fig, ax = plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
+    _draw_pushover_axis(ax, pushover, "first_story_drift_percent", "first_story_shear_kN", "First-story drift ratio (%)", "First-story shear (kN)")
+    _save(fig, out / "cyclic_pushover_first_story_response.pdf")
 
 
 def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:

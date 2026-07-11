@@ -1,9 +1,12 @@
-﻿"""?
+"""?
 ?"""
 
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+import json
+import tempfile
 import re
 import warnings
 
@@ -20,7 +23,11 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import norm
+from eqsig import single as eqsig_single
+from MDOFModel.analysis import IDA_2D as mdof_ida_2d
+from MDOFModel.analysis import ReadRecord as mdof_read_record
 
+from .Alpha_CNcode import Alpha_CNcode, Tg_CNcode, alphaMax_CNcode
 from .components import custom_angle_limit_states, mrf_imk_direct_rotation_limit_state_summary
 from .config import StudyConfig
 from .hazus import hazus_replacement_parameters
@@ -46,9 +53,15 @@ DEFAULT_FIGURE_SIZE_CM = (10.0, 8.0)
 DEFAULT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in DEFAULT_FIGURE_SIZE_CM)
 WIDE_FIGURE_SIZE_CM = (16.0, 8.0)
 WIDE_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in WIDE_FIGURE_SIZE_CM)
+CDF_FIGURE_SIZE_CM = (14.0, 6.0)
+CDF_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in CDF_FIGURE_SIZE_CM)
+RECOVERY_FIGURE_SIZE_CM = (10.0, 6.0)
+RECOVERY_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in RECOVERY_FIGURE_SIZE_CM)
+STORY_BREAKDOWN_FIGURE_SIZE_CM = (12.0, 8.0)
+STORY_BREAKDOWN_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in STORY_BREAKDOWN_FIGURE_SIZE_CM)
 COMPONENT_FIGURE_SIZE_CM = (18.0, 8.0)
 COMPONENT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in COMPONENT_FIGURE_SIZE_CM)
-DEFAULT_FONT_SIZE_PT = 10
+DEFAULT_FONT_SIZE_PT = 12
 JOURNAL_DPI = 600
 
 BASE_COLORS = {
@@ -64,30 +77,31 @@ SYSTEM_COLORS = {
     "model_SC_angle_mrf": BASE_COLORS["green"],
 }
 SYSTEM_LABELS = {
-    "mrf": "Conventional MRF",
+    "mrf": "MRF",
     "angle_mrf": "Replaceable-angle MRF",
-    "model_SC_angle_mrf": "SC angle",
+    "model_SC_angle_mrf": "SC-HSF",
 }
 LOSS_STACK_COLUMNS = [
-    ("repair_cost_structural_usd", "Structural repair", BASE_COLORS["blue"], ""),
-    ("repair_cost_nonstructural_usd", "Nonstructural repair", BASE_COLORS["gold"], ""),
+    ("repair_cost_structural_usd", "Structural repair", BASE_COLORS["gold"], ""),
+    ("repair_cost_nonstructural_usd", "Nonstructural repair", BASE_COLORS["blue"], ""),
     ("replacement_cost_collapse_usd", "Collapse replacement", BASE_COLORS["purple"], "///"),
     ("replacement_cost_irreparable_usd", "Irreparable replacement", BASE_COLORS["rose"], ""),
 ]
 TIME_STACK_COLUMNS = [
-    ("repair_time_structural_days", "Structural repair", BASE_COLORS["blue"], ""),
-    ("repair_time_nonstructural_days", "Nonstructural repair", BASE_COLORS["gold"], ""),
+    ("repair_time_structural_days", "Structural repair", BASE_COLORS["gold"], ""),
+    ("repair_time_nonstructural_days", "Nonstructural repair", BASE_COLORS["blue"], ""),
     ("replacement_time_collapse_days", "Collapse replacement", BASE_COLORS["purple"], "///"),
     ("replacement_time_irreparable_days", "Irreparable replacement", BASE_COLORS["rose"], ""),
 ]
 COMPONENT_CATEGORY_COLORS = {
-    "structural": BASE_COLORS["blue"],
-    "nonstructural": BASE_COLORS["gold"],
+    "structural": BASE_COLORS["gold"],
+    "nonstructural": BASE_COLORS["blue"],
 }
 COMPONENT_CATEGORY_LABELS = {
-    "structural": "Structural components",
-    "nonstructural": "Nonstructural components",
+    "structural": "Structural",
+    "nonstructural": "Nonstructural",
 }
+EXTRA_REPRESENTATIVE_RETURN_PERIODS = (5503, 11343)
 IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
 SYSTEM_LINE_STYLES = {
     "mrf": "-",
@@ -187,20 +201,27 @@ ZH_REQUIRED_FONTS = ("Times New Roman", "SimSun")
 _ZH_FONT_WARNING_EMITTED = False
 ZH_EXACT_TEXT = {
     "Conventional MRF": "普通钢框架",
+    "MRF": "普通钢框架",
     "Replaceable-angle MRF": "可更换耗能角钢框架",
     "SC angle": "自复位角钢框架",
-    "MRF": "普通钢框架",
+    "SC-HSF": "自复位混合钢框架",
     "Angle MRF": "角钢框架",
-    "IMK beam hinge": "IMK 梁端铰",
-    "Replaceable-angle hinge": "可更换角钢节点铰",
-    "SC complete node": "自复位完整节点",
+    "IMK beam hinge": "MRF 的 IMK 节点",
+    "IMK joints for MRF": "MRF 的 IMK 节点",
+    "Replaceable-angle hinge": "可更换耗能节点",
+    "Replaceable energy dissipation joints": "可更换耗能节点",
+    "SC complete node": "自复位节点",
+    "Self-centering joints": "自复位节点",
     "Probability": "概率",
     "Cumulative probability": "累积概率",
     "Annual frequency of exceedance": "年均超越频率",
     "Mean repair cost (kUSD)": "平均维修费用（千美元）",
     "Mean sequential repair time (days)": "平均顺序维修时间（天）",
+    "Mean sequential repair\ntime (days)": "平均顺序维修时间\n（天）",
     "Mean annual loss (kUSD)": "平均年损失（千美元）",
     "Mean annual loss contribution (kUSD/year)": "平均年损失贡献（千美元/年）",
+    "Mean annual loss\ncontribution (kUSD/year)": "平均年损失贡献\n（千美元/年）",
+    "Mean annual repair time\ncontribution (days/year)": "平均年维修时间贡献\n（天/年）",
     "Mean component repair cost (kUSD)": "构件平均维修费用（千美元）",
     "Repair cost (kUSD)": "维修费用（千美元）",
     "Repair time (days)": "维修时间（天）",
@@ -224,6 +245,12 @@ ZH_EXACT_TEXT = {
     "Component": "构件",
     "Story": "楼层",
     "Rotation (rad)": "转角（rad）",
+    "Period (s)": "周期（s）",
+    "Spectral acceleration, Sa (g)": "谱加速度 Sa（g）",
+    "Scaled record components": "调幅地震波分量",
+    "Median scaled spectrum": "调幅谱中值",
+    "CN code MCE spectrum": "规范 MCE 谱",
+    "Fundamental period": "基本周期",
     "Peak rotation (rad)": "峰值转角（rad）",
     "Peak interstory drift ratio (%)": "峰值层间位移角（%）",
     "Return period (years)": "重现期（年）",
@@ -234,17 +261,25 @@ ZH_EXACT_TEXT = {
     "Moment (kN-m)": "弯矩（kN·m）",
     "Roof response": "屋顶响应",
     "First-story response": "首层响应",
-    "Loss target Sa": "损失分析目标 Sa",
+    "Loss target Sa": "各体系强度点",
+    "Individual intensity levels": "各体系强度点",
     "No IDA data": "无 IDA 数据",
     "No loss data": "无损失数据",
     "No repair cost data": "无维修费用数据",
     "No component data": "无构件数据",
-    "$S_a(T_1)$ (g)": "$S_a(T_1)$ (g)",
+    "Sa(T1) (g)": "Sa(T1) (g)",
 }
 ZH_REPLACEMENTS = (
     ("Replaceable-angle MRF", "可更换耗能角钢框架"),
     ("Conventional MRF", "普通钢框架"),
     ("SC angle", "自复位角钢框架"),
+    ("SC-HSF", "自复位混合钢框架"),
+    ("IMK joints for MRF", "MRF 的 IMK 节点"),
+    ("Replaceable energy dissipation joints", "可更换耗能节点"),
+    ("Self-centering joints", "自复位节点"),
+    ("Individual intensity levels", "各体系强度点"),
+    ("IMK joint rotation demands for MRF", "MRF 的 IMK 节点转角需求"),
+    ("Replaceable energy dissipation joint rotation demands", "可更换耗能节点转角需求"),
     ("Angle MRF", "角钢框架"),
     ("PRA rotation demand", "PRA 转角需求"),
     ("story rotation demand", "楼层转角需求"),
@@ -259,7 +294,7 @@ ZH_REPLACEMENTS = (
     ("collapse", "倒塌"),
     ("Bar order by IM:", "柱状图顺序（按 IM）："),
     ("Bar order:", "柱状图顺序："),
-    ("Loss target Sa", "损失分析目标 Sa"),
+    ("Loss target Sa", "各体系强度点"),
     ("analyzed IM", "已分析 IM"),
     ("Target", "目标"),
     ("target", "目标"),
@@ -305,7 +340,7 @@ def _short_system_label(system: str) -> str:
     return {
         "mrf": "MRF",
         "angle_mrf": "Angle MRF",
-        "model_SC_angle_mrf": "SC angle",
+        "model_SC_angle_mrf": "SC-HSF",
     }.get(system, system)
 
 
@@ -505,6 +540,12 @@ def _chinese_svg_path(path: Path) -> Path:
     return path.with_name(f"{path.stem}_zh.svg")
 
 
+def _strip_figure_number_prefix(path: Path) -> Path:
+    """去掉图件文件名前的数字编号前缀。"""
+
+    return path.with_name(re.sub(r"^\d+_", "", path.name))
+
+
 def _enforce_svg_font_families(path: Path) -> None:
     """统一 SVG 内所有文本的中英文字体回退顺序。
 
@@ -563,8 +604,9 @@ def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_i
 
 
 def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None) -> None:
-    """Doc."""
+    """保存英文 PDF 和对应中文 SVG，文件名不带数字编号前缀。"""
 
+    path = _strip_figure_number_prefix(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _polish_figure(fig)
     if tight_layout:
@@ -771,7 +813,7 @@ def _format_ida_axes(ax: plt.Axes, ida: pd.DataFrame) -> None:
             color=_darken(BASE_COLORS["rose"], 0.25),
         )
     ax.set_xlabel("Peak interstory drift ratio (%)")
-    ax.set_ylabel(r"$S_a(T_1)$ (g)")
+    ax.set_ylabel("Sa(T1) (g)")
     ax.set_xlim(0.0, _ida_x_axis_right_percent(ida))
 
 
@@ -854,6 +896,295 @@ def _format_annual_frequency_axis(ax: plt.Axes, config: StudyConfig | None = Non
     ax.set_ylabel("Annual frequency of exceedance")
 
 
+def _read_mdof_record_acceleration(record_base_path: str) -> tuple[float, np.ndarray]:
+    """读取 MDOFModel 内置 FEMA P-695 地震动并返回其原始加速度序列。
+
+    MDOFModel 的 FEMA 记录以无扩展名的基准路径保存；本函数复用其
+    ``ReadRecord`` 接口转换为临时文本文件，随后返回时间步长和 g 单位加速度。
+    """
+
+    with tempfile.NamedTemporaryFile(suffix=".dat", delete=False) as temporary_file:
+        temporary_path = Path(temporary_file.name)
+    try:
+        delta_t, _ = mdof_read_record.ReadRecord(record_base_path, temporary_path.as_posix())
+        acceleration_g = np.atleast_1d(np.loadtxt(temporary_path, dtype=float))
+        return float(delta_t), acceleration_g
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _mce_code_spectrum(config: StudyConfig, periods_s: np.ndarray) -> tuple[np.ndarray, float]:
+    """计算当前场地条件下 5% 阻尼 MCE 规范反应谱及其特征周期。"""
+
+    code = config.hazard_code
+    mce_level = code.level_map.get("MCE")
+    tg_s = Tg_CNcode(code.eq_group, code.site_class)
+    alpha_max = alphaMax_CNcode(mce_level, code.seismic_design_level) if mce_level else None
+    if tg_s is None or alpha_max is None:
+        raise ValueError("无法根据当前配置计算 MCE 规范反应谱。")
+    spectrum = np.asarray(
+        [Alpha_CNcode(float(period), float(tg_s), float(alpha_max), float(code.damping_ratio)) for period in periods_s],
+        dtype=float,
+    )
+    return spectrum, float(tg_s)
+
+
+def _current_system_periods(config: StudyConfig) -> pd.DataFrame:
+    """读取当前材料配置下各结构体系的一阶周期，供地震动调幅与谱图使用。"""
+
+    path = project_root() / "results" / "model_periods.csv"
+    if not path.exists():
+        return pd.DataFrame(columns=["system", "T1_s"])
+    periods = pd.read_csv(path)
+    required_columns = {"system", "T1_s", "material_config_signature"}
+    if not required_columns.issubset(periods.columns):
+        return pd.DataFrame(columns=["system", "T1_s"])
+    current = periods[
+        (periods["system"].astype(str).isin(config.systems))
+        & (periods["material_config_signature"].astype(str) == config.materials.signature)
+    ]
+    return current.loc[:, ["system", "T1_s"]].drop_duplicates(subset="system")
+
+
+MCE_SPECTRUM_CACHE_SCHEMA = "mce_scaled_spectra_eqsig_v2"
+MCE_SPECTRUM_DATA_COLUMNS = {
+    "system", "record_pair", "record_component", "direction", "period_s", "sa_g",
+    "scale_factor", "fundamental_period_s", "target_mce_sa_g",
+}
+
+
+def _mce_spectrum_cache_signature(
+    config: StudyConfig,
+    periods: pd.DataFrame,
+    record_pairs: list[tuple[str, str]],
+    spectrum_periods_s: np.ndarray,
+) -> str:
+    """生成地震动反应谱缓存的输入签名，避免关键参数变更后误复用旧数据。"""
+
+    payload = {
+        "schema": MCE_SPECTRUM_CACHE_SCHEMA,
+        "systems": list(config.systems),
+        "material_signature": config.materials.signature,
+        "hazard_code": {
+            "seismic_design_level": config.hazard_code.seismic_design_level,
+            "eq_group": config.hazard_code.eq_group,
+            "site_class": config.hazard_code.site_class,
+            "damping_ratio": config.hazard_code.damping_ratio,
+            "mce_level": config.hazard_code.level_map.get("MCE"),
+        },
+        "periods_s": {
+            str(row.system): float(row.T1_s)
+            for row in periods.sort_values("system").itertuples(index=False)
+        },
+        "record_pairs": [[str(path_x), str(path_y)] for path_x, path_y in record_pairs],
+        "spectrum_periods_s": [float(value) for value in spectrum_periods_s],
+        "mdofmodel_version": installed_package_version("MDOFModel"),
+        "eqsig_version": installed_package_version("eqsig"),
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _load_cached_mce_spectra(cache_path: Path, metadata_path: Path, signature: str, expected_rows: int) -> pd.DataFrame | None:
+    """读取校验通过的反应谱缓存；缺失、损坏或输入不一致时返回 ``None``。"""
+
+    if not cache_path.exists() or not metadata_path.exists():
+        return None
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if metadata.get("schema") != MCE_SPECTRUM_CACHE_SCHEMA or metadata.get("signature") != signature:
+            return None
+        cached = pd.read_csv(cache_path)
+    except (OSError, ValueError, json.JSONDecodeError, pd.errors.ParserError):
+        return None
+    if not MCE_SPECTRUM_DATA_COLUMNS.issubset(cached.columns) or len(cached) != expected_rows:
+        return None
+    return cached
+
+
+def _eqsig_response_spectrum_g(
+    acceleration_g: np.ndarray,
+    delta_t: float,
+    periods_s: np.ndarray,
+    damping_ratio: float,
+) -> np.ndarray:
+    """使用 eqsig 计算指定阻尼比下的伪谱加速度，输入和输出均采用 g 单位。"""
+
+    signal = eqsig_single.AccSignal(np.asarray(acceleration_g, dtype=float), float(delta_t))
+    signal.generate_response_spectrum(
+        response_times=np.asarray(periods_s, dtype=float),
+        xi=float(damping_ratio),
+    )
+    return np.asarray(signal.s_a, dtype=float)
+
+
+def _calculate_mce_scaled_spectra(
+    config: StudyConfig,
+    periods: pd.DataFrame,
+    record_pairs: list[tuple[str, str]],
+    spectrum_periods_s: np.ndarray,
+) -> pd.DataFrame:
+    """使用 eqsig 计算 FEMA P-695 全部双向记录的 MCE 调幅反应谱数据。"""
+
+    # 先只读取一次原始记录，随后用于各体系不同基本周期下的整段谱计算。
+    record_cache: list[tuple[str, str, float, np.ndarray, float, np.ndarray]] = []
+    for record_x, record_y in record_pairs:
+        dt_x, accel_x = _read_mdof_record_acceleration(record_x)
+        dt_y, accel_y = _read_mdof_record_acceleration(record_y)
+        record_cache.append((record_x, record_y, dt_x, accel_x, dt_y, accel_y))
+
+    code = config.hazard_code
+    tg_s = Tg_CNcode(code.eq_group, code.site_class)
+    alpha_max = alphaMax_CNcode(code.level_map["MCE"], code.seismic_design_level)
+    if tg_s is None or alpha_max is None:
+        raise ValueError("无法根据当前配置计算 MCE 规范反应谱。")
+
+    rows: list[dict[str, float | str]] = []
+    for system in config.systems:
+        period_s = float(periods.loc[periods["system"].astype(str) == system, "T1_s"].iloc[0])
+        target_sa_g = float(Alpha_CNcode(period_s, float(tg_s), float(alpha_max), code.damping_ratio))
+        # 在同一次 eqsig 调用中包含基本周期和绘图网格，避免重复谱计算。
+        response_periods_s = np.unique(np.append(spectrum_periods_s, period_s))
+        for record_x, record_y, dt_x, accel_x, dt_y, accel_y in record_cache:
+            response_x = _eqsig_response_spectrum_g(accel_x, dt_x, response_periods_s, code.damping_ratio)
+            response_y = _eqsig_response_spectrum_g(accel_y, dt_y, response_periods_s, code.damping_ratio)
+            seed_x = float(np.interp(period_s, response_periods_s, response_x))
+            seed_y = float(np.interp(period_s, response_periods_s, response_y))
+            seed_gm = float(np.sqrt(seed_x * seed_y)) if seed_x > 0.0 and seed_y > 0.0 else max(seed_x, seed_y, 1.0e-12)
+            scale_factor = target_sa_g / seed_gm
+            pair_name = f"{Path(record_x).name}+{Path(record_y).name}"
+            for direction, record_path, response in (
+                ("X", record_x, response_x),
+                ("Y", record_y, response_y),
+            ):
+                spectrum = np.interp(spectrum_periods_s, response_periods_s, response) * scale_factor
+                rows.extend(
+                    {
+                        "system": system,
+                        "record_pair": pair_name,
+                        "record_component": Path(record_path).name,
+                        "direction": direction,
+                        "period_s": float(value),
+                        "sa_g": float(sa),
+                        "scale_factor": float(scale_factor),
+                        "fundamental_period_s": period_s,
+                        "target_mce_sa_g": target_sa_g,
+                    }
+                    for value, sa in zip(spectrum_periods_s, spectrum, strict=True)
+                )
+    return pd.DataFrame(rows)
+
+def _plot_mce_spectrum_data(
+    config: StudyConfig,
+    periods: pd.DataFrame,
+    spectrum_periods_s: np.ndarray,
+    code_spectrum_g: np.ndarray,
+    spectrum_data: pd.DataFrame,
+    out: Path,
+) -> None:
+    """基于已计算或已缓存的谱数据绘制 MCE 调幅地震动反应谱图。"""
+
+    _style()
+    # 地震动谱图按论文排版固定为 12 cm x 10 cm。
+    figure_width_cm = 12.0
+    figure_height_cm = 10.0
+    # 本图单独放大字体，便于在论文版面中直接阅读。
+    figure_font_size = DEFAULT_FONT_SIZE_PT + 4
+    fig, axes = plt.subplots(
+        len(config.systems),
+        1,
+        figsize=(figure_width_cm * CM_TO_INCH, figure_height_cm * CM_TO_INCH),
+        sharex=True,
+        squeeze=False,
+    )
+
+    for axis, system in zip(axes[:, 0], config.systems, strict=True):
+        period_s = float(periods.loc[periods["system"].astype(str) == system, "T1_s"].iloc[0])
+        system_data = spectrum_data[spectrum_data["system"].astype(str) == system]
+        target_sa_g = float(system_data["target_mce_sa_g"].iloc[0])
+        record_color = _lighten(_system_color(system), 0.60)
+        scaled_spectra: list[np.ndarray] = []
+        component_groups = system_data.groupby(["record_pair", "record_component", "direction"], sort=False)
+        for group_index, (_, component_data) in enumerate(component_groups):
+            component_data = component_data.sort_values("period_s")
+            spectrum = component_data["sa_g"].to_numpy(dtype=float)
+            scaled_spectra.append(spectrum)
+            axis.plot(
+                component_data["period_s"],
+                spectrum,
+                color=record_color,
+                linewidth=0.45,
+                alpha=0.65,
+                label="Scaled record components" if group_index == 0 else "_nolegend_",
+                zorder=1,
+            )
+        median_spectrum = np.median(np.vstack(scaled_spectra), axis=0)
+        axis.plot(spectrum_periods_s, median_spectrum, color=BASE_COLORS["rose"], linewidth=1.25, label="Median scaled spectrum", zorder=3)
+        axis.plot(spectrum_periods_s, code_spectrum_g, color=BASE_COLORS["gold"], linewidth=1.35, label="CN code MCE spectrum", zorder=4)
+        axis.axvline(period_s, color=BASE_COLORS["purple"], linestyle="--", linewidth=0.9, label="Fundamental period", zorder=2)
+        axis.scatter([period_s], [target_sa_g], color=BASE_COLORS["purple"], edgecolor=AXIS_COLOR, linewidth=0.35, s=22, zorder=5)
+        axis.set_xlim(float(spectrum_periods_s.min()), float(spectrum_periods_s.max()))
+        axis.set_ylim(bottom=0.0)
+        axis.tick_params(axis="both", labelsize=figure_font_size)
+        axis.text(0.02, 0.94, _system_label(system), transform=axis.transAxes, va="top", ha="left", fontsize=figure_font_size)
+        axis.legend(loc="upper right", ncol=1, fontsize=figure_font_size, handlelength=1.2, labelspacing=0.18)
+
+    # 两个子图共用纵坐标标题，放在整幅图的垂直中部以减少重复文字。
+    fig.supylabel("Spectral acceleration, Sa (g)", x=0.035, fontsize=figure_font_size)
+    axes[-1, 0].set_xlabel("Period (s)", fontsize=figure_font_size)
+    fig.subplots_adjust(left=0.20, right=0.98, bottom=0.10, top=0.98, hspace=0.20)
+    _save(fig, out / "ground_motion_spectra_mce.pdf", tight_layout=False)
+
+
+def plot_mce_scaled_ground_motion_spectra(config: StudyConfig, out: Path) -> None:
+    """绘制全部 IDA 地震波按各体系 MCE 基本周期谱值调幅后的反应谱。
+
+    首先校验 ``results`` 中的反应谱缓存。缓存签名覆盖模型周期、材料、规范参数、
+    FEMA P-695 记录对、MDOFModel 版本和谱网格；输入不变时直接绘图，输入变化时
+    自动重算并更新缓存，从而避免每次执行主程序都重复进行反应谱积分。
+    """
+
+    source = config.ida_ground_motion_source.strip().lower()
+    if source not in {"fema_p695", "fema_p695_default", "mdofmodel_default"}:
+        warnings.warn("当前谱图仅支持 MDOFModel 内置 FEMA P-695 双向记录。", RuntimeWarning, stacklevel=2)
+        return
+
+    periods = _current_system_periods(config)
+    if set(periods["system"].astype(str)) != set(config.systems):
+        warnings.warn("缺少当前模型周期结果，跳过 MCE 调幅地震动谱图。", RuntimeWarning, stacklevel=2)
+        return
+
+    record_pairs = mdof_ida_2d.load_fema_records(bidir=True)
+    if config.ida_max_records is not None:
+        record_pairs = record_pairs[: config.ida_max_records]
+    if not record_pairs:
+        return
+
+    spectrum_periods_s = np.geomspace(0.02, 5.0, 121)
+    code_spectrum_g, _ = _mce_code_spectrum(config, spectrum_periods_s)
+    cache_path = project_root() / "results" / "mce_scaled_ground_motion_spectra.csv"
+    metadata_path = project_root() / "results" / "mce_scaled_ground_motion_spectra_cache.json"
+    expected_rows = len(config.systems) * len(record_pairs) * 2 * len(spectrum_periods_s)
+    signature = _mce_spectrum_cache_signature(config, periods, record_pairs, spectrum_periods_s)
+    spectrum_data = _load_cached_mce_spectra(cache_path, metadata_path, signature, expected_rows)
+
+    if spectrum_data is None:
+        print("[plot] MCE 调幅反应谱：缓存未命中，开始计算。", flush=True)
+        spectrum_data = _calculate_mce_scaled_spectra(config, periods, record_pairs, spectrum_periods_s)
+        spectrum_data.to_csv(cache_path, index=False, encoding="utf-8-sig")
+        metadata_path.write_text(
+            json.dumps(
+                {"schema": MCE_SPECTRUM_CACHE_SCHEMA, "signature": signature},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    else:
+        print("[plot] MCE 调幅反应谱：复用缓存。", flush=True)
+
+    _plot_mce_spectrum_data(config, periods, spectrum_periods_s, code_spectrum_g, spectrum_data, out)
+
 def plot_hazard(config: StudyConfig, out: Path) -> None:
     """?"""
 
@@ -905,10 +1236,10 @@ def plot_hazard(config: StudyConfig, out: Path) -> None:
                     s=18,
                     marker="o",
                     zorder=4,
-                    label="Loss target Sa" if not loss_marker_used else "_nolegend_",
+                    label="Individual intensity levels" if not loss_marker_used else "_nolegend_",
                 )
                 loss_marker_used = True
-        ax.legend(loc="best", fontsize=8)
+        ax.legend(loc="best")
     else:
         ax.loglog(curve["sa_g"], curve["annual_frequency"], color=_darken(BASE_COLORS["green"], 0.50), linewidth=1.35)
         ax.scatter(
@@ -930,9 +1261,9 @@ def plot_hazard(config: StudyConfig, out: Path) -> None:
                 s=18,
                 marker="o",
                 zorder=4,
-                label="Loss target Sa",
+                label="Individual intensity levels",
             )
-    ax.set_xlabel(r"$S_a(T_1)$ (g)")
+    ax.set_xlabel("Sa(T1) (g)")
     ax.set_xlim(right=float(config.loss_intensity_grid.max_sa_g))
     _format_annual_frequency_axis(ax, config)
     _save(fig, out / "13_hazard_curve.pdf")
@@ -1019,7 +1350,7 @@ def _add_return_period_lines(
             rotation=90,
             ha="center",
             va="top",
-            fontsize=7,
+            fontsize=DEFAULT_FONT_SIZE_PT,
             color=color,
             transform=ax.get_xaxis_transform(),
             clip_on=True,
@@ -1164,14 +1495,24 @@ def _rotation_boxplot_axes(count: int) -> tuple[plt.Figure, np.ndarray]:
     return fig, np.atleast_1d(axes).ravel()
 
 
-def _format_rotation_boxplot_axis(ax: plt.Axes, im_values: list[float], title: str, *, show_xticks: bool) -> None:
+def _format_rotation_boxplot_axis(
+    ax: plt.Axes,
+    im_values: list[float],
+    title: str,
+    *,
+    show_xticks: bool,
+    label_every_other: bool = False,
+) -> None:
     """?"""
 
     ax.set_title(title)
     ax.set_xlim(-0.6, max(len(im_values) - 0.4, 0.6))
     ax.set_xticks(np.arange(len(im_values), dtype=float))
     labels = [f"{value:.2f}".rstrip("0").rstrip(".") for value in im_values]
-    ax.set_xticklabels(labels if show_xticks else [], rotation=45, ha="right", rotation_mode="anchor", fontsize=8)
+    if label_every_other:
+        labels = [label if index % 2 == 0 else "" for index, label in enumerate(labels)]
+    # Sa 离散点较多时斜排容易互相压住，统一竖排保证 SC angle PRA 图也清晰。
+    ax.set_xticklabels(labels if show_xticks else [], rotation=90, ha="center", fontsize=DEFAULT_FONT_SIZE_PT)
 
 
 def _draw_rotation_boxes(ax: plt.Axes, grouped: pd.core.groupby.DataFrameGroupBy, column: str, im_values: list[float], color: str) -> float:
@@ -1309,7 +1650,14 @@ def _plot_rotation_boxplot_panels(
         _draw_rotation_boxes(ax, grouped, column, im_values, color)
         legend_handles = _draw_angle_limit_state_lines(ax, limit_states)
         show_xticks = len(panels) <= 4 or panel_index >= len(axes) - max(cols, 1)
-        _format_rotation_boxplot_axis(ax, im_values, panel_title, show_xticks=show_xticks)
+        label_every_other = title_suffix == "PRA rotation demand" and system == "mrf"
+        _format_rotation_boxplot_axis(
+            ax,
+            im_values,
+            panel_title,
+            show_xticks=show_xticks,
+            label_every_other=label_every_other,
+        )
 
     for ax in axes[len(panels) :]:
         ax.set_visible(False)
@@ -1321,23 +1669,31 @@ def _plot_rotation_boxplot_panels(
     left_margin = 0.08
     right_margin = 0.82 if legend_handles else 0.99
     plot_center_x = (left_margin + right_margin) * 0.5
-    fig.suptitle(f"{_system_label(system)} {title_suffix}", fontsize=DEFAULT_FONT_SIZE_PT, x=plot_center_x, y=0.98)
-    fig.text(plot_center_x, 0.045, r"$S_a(T_1)$ (g)", ha="center", va="center")
+    if title_suffix == "PRA rotation demand" and system == "mrf":
+        title = "IMK joint rotation demands for MRF"
+    elif title_suffix == "PRA rotation demand" and system == "model_SC_angle_mrf":
+        title = "Replaceable energy dissipation joint rotation demands"
+    else:
+        title = f"{_system_label(system)} {title_suffix}"
+    fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT, x=plot_center_x, y=0.98)
+    bottom_margin = 0.205 if title_suffix == "PRA rotation demand" else 0.16
+    xlabel_y = 0.052 if title_suffix == "PRA rotation demand" else 0.045
+    fig.text(plot_center_x, xlabel_y, "Sa(T1) (g)", ha="center", va="center")
     fig.text(0.012, 0.52, "Peak rotation (rad)", ha="center", va="center", rotation="vertical")
     if legend_handles:
         fig.legend(
             handles=legend_handles,
             loc="upper left",
-            bbox_to_anchor=(0.845, 0.975),
+            bbox_to_anchor=(0.845, 0.55),
             ncol=1,
             frameon=False,
-            fontsize=7.2,
+            fontsize=DEFAULT_FONT_SIZE_PT,
             handlelength=1.25,
             handletextpad=0.35,
             labelspacing=0.20,
             borderaxespad=0.0,
         )
-    fig.subplots_adjust(left=left_margin, right=right_margin, bottom=0.16, top=0.86, wspace=0.16, hspace=0.34)
+    fig.subplots_adjust(left=left_margin, right=right_margin, bottom=bottom_margin, top=0.86, wspace=0.16, hspace=0.34)
     _save(fig, out / filename, tight_layout=False, bbox_inches="tight")
 
 
@@ -1659,15 +2015,13 @@ def _plot_collapse_irreparable_probability(
         plt.close(fig)
         return
     ax.set_xticks(x_positions)
-    ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
-    ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
+    ax.set_xticklabels(x_labels, rotation=90, ha="center")
+    ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else "Sa(T1) (g)")
     ax.set_ylabel("Probability")
-    ax.set_ylim(0.0, 1.02)
+    ax.set_ylim(0.0, 1.0)
     ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
-    if irreparable_ratio is not None:
-        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
     _add_return_period_lines(ax, x_values, config, x_column=x_column)
-    ax.legend(loc="best", fontsize=7.5, frameon=False)
+    ax.legend(loc="best", frameon=False)
     _save(fig, out / f"16_collapse_irreparable_probability{file_suffix}.pdf")
 
 
@@ -1680,7 +2034,7 @@ def _external_legend(ax: plt.Axes, handles: list, *, anchor_x: float = 1.16) -> 
         ncol=1,
         loc="upper left",
         bbox_to_anchor=(anchor_x, 1.0),
-        fontsize=7.5,
+        fontsize=DEFAULT_FONT_SIZE_PT,
         handlelength=1.2,
         handletextpad=0.35,
         labelspacing=0.22,
@@ -1689,9 +2043,12 @@ def _external_legend(ax: plt.Axes, handles: list, *, anchor_x: float = 1.16) -> 
 
 
 def _component_label(component_id: str) -> str:
-    """Doc."""
+    """把 pelicun 构件 ID 转成图中使用的短标签。"""
 
     text = str(component_id)
+    pra_match = re.search(r"(PRA[1-8])", text)
+    if pra_match:
+        return pra_match.group(1)
     if text.startswith("CUSTOM.REPLACEABLE_ANGLE."):
         return text.replace("CUSTOM.REPLACEABLE_ANGLE.", "Angle ")
     if text == "CUSTOM.REPLACEABLE_ANGLE":
@@ -1744,6 +2101,55 @@ def _design_level_targets(
     return targets
 
 
+def _extra_return_period_targets(
+    im_values: list[float],
+    selected_ims: set[float],
+    system: str | None = None,
+    x_column: str = "IM_g",
+) -> list[dict[str, float | str]]:
+    """按指定重现期补充代表损失强度点。
+
+    当损失横轴采用共同年超越频率时，函数从已有损失目标强度表中读取
+    各体系对应的 Sa，并在当前损失结果中选择最接近的年超越频率点。
+    """
+
+    if x_column != "annual_frequency" or not im_values:
+        return []
+    targets_path = project_root() / "results" / "loss_intensity_targets.csv"
+    if not targets_path.exists():
+        return []
+    target_table = pd.read_csv(targets_path)
+    required = {"annual_frequency", "target_sa_g"}
+    if not required.issubset(target_table.columns):
+        return []
+    if system is not None and "system" in target_table.columns:
+        target_table = target_table[target_table["system"].astype(str) == str(system)].copy()
+    if target_table.empty:
+        return []
+
+    im_array = np.asarray(sorted(set(float(value) for value in im_values)), dtype=float)
+    targets: list[dict[str, float | str]] = []
+    for return_period in EXTRA_REPRESENTATIVE_RETURN_PERIODS:
+        annual_frequency = 1.0 / float(return_period)
+        selected_im = float(im_array[np.argmin(np.abs(im_array - annual_frequency))])
+        key = round(selected_im, 8)
+        if key in selected_ims:
+            continue
+        row_index = (target_table["annual_frequency"].astype(float) - selected_im).abs().idxmin()
+        row = target_table.loc[row_index]
+        selected_ims.add(key)
+        targets.append(
+            {
+                "level": f"{return_period}-year",
+                "target_sa_g": float(row["target_sa_g"]),
+                "selected_im_g": selected_im,
+                "selected_annual_frequency": selected_im,
+                "return_period_year": int(return_period),
+            }
+        )
+    return targets
+
+
 def _representative_design_level_targets(
     config: StudyConfig,
     im_values: list[float],
@@ -1777,6 +2183,7 @@ def _representative_design_level_targets(
                     "return_period_year": 0,
                 }
             )
+    targets.extend(_extra_return_period_targets(im_values, selected_ims, system=system, x_column=x_column))
     return targets
 
 
@@ -1785,11 +2192,28 @@ def _target_label(target: dict[str, float | str]) -> str:
 
     level = str(target["level"])
     selected_im = float(target["selected_im_g"])
+    return_period = int(float(target.get("return_period_year", 0) or 0))
+    if return_period > 0:
+        if level in {"SLE", "DBE", "MCE"}:
+            return f"{level} ({return_period}-year)"
+        return f"{return_period}-year"
     if level.startswith("IM "):
         return f"IM = {selected_im:.2f} g"
     return f"{level}, IM = {selected_im:.2f} g"
 
 
+
+def _compact_return_period_order_label(targets: list[dict[str, float | str]]) -> str:
+    """生成楼层损失图右上角的紧凑柱状顺序说明。"""
+
+    labels: list[str] = []
+    for target in targets:
+        return_period = int(float(target.get("return_period_year", 0) or 0))
+        if return_period > 0:
+            labels.append(str(return_period))
+        else:
+            labels.append(f"{float(target['selected_im_g']):.2f}g")
+    return f"Order (yr): {', '.join(labels)}"
 def _representative_target_colors(count: int) -> list[str]:
     """Doc."""
 
@@ -1826,6 +2250,7 @@ def _plot_loss_cdf_axis(
     x_column: str = "IM_g",
     *,
     show_legend: bool = True,
+    x_limit: float | None = None,
 ) -> None:
     """Plot mean sequential repair time composition."""
 
@@ -1847,10 +2272,38 @@ def _plot_loss_cdf_axis(
         )
     ax.set_xlabel(xlabel)
     ax.set_ylabel("Cumulative probability")
-    ax.set_ylim(0.0, 1.02)
-    ax.set_xlim(left=0.0)
+    ax.set_ylim(0.0, 1.0)
+    ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
+    if x_limit is not None and np.isfinite(x_limit) and x_limit > 0.0:
+        ax.set_xlim(0.0, x_limit)
+    else:
+        ax.set_xlim(left=0.0)
     if show_legend:
-        ax.legend(fontsize=6.5, handlelength=1.5, labelspacing=0.18)
+        ax.legend(handlelength=1.5, labelspacing=0.18)
+
+
+def _cdf_reference_axis_limit(
+    system_loss: pd.DataFrame,
+    targets: list[dict[str, float | str]],
+    value_column: str,
+    value_scale: float,
+    x_column: str,
+) -> float | None:
+    """根据参考体系的 CDF 样本估计紧凑横轴上限。"""
+
+    values: list[float] = []
+    for target in targets:
+        selected_im = float(target["selected_im_g"])
+        group = system_loss[np.isclose(system_loss[x_column].astype(float), selected_im)]
+        if group.empty or value_column not in group.columns:
+            continue
+        scaled = group[value_column].astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float) / value_scale
+        values.extend(float(value) for value in scaled if np.isfinite(value) and value >= 0.0)
+    if not values:
+        return None
+    # 使用高分位数压缩极端尾部，让 MRF 与 SC-HSF 的主体 CDF 更容易并排比较。
+    limit = float(np.nanpercentile(np.asarray(values, dtype=float), 99.5)) * 1.05
+    return max(limit, 1.0)
 
 
 def _plot_repair_cdf_by_system(
@@ -1863,20 +2316,34 @@ def _plot_repair_cdf_by_system(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """Doc."""
+    """绘制维修费用和维修时间 CDF，并统一不同体系的横轴范围。"""
 
     required = {"system", "IM_g", "repair_cost_total_usd", "repair_time_days"}
     if base.empty or not required.issubset(base.columns):
         return
+
     order = {"mrf": 23, "angle_mrf": 24, "model_SC_angle_mrf": 25}
+    target_by_system = {
+        system: _representative_design_level_targets(config, im_values, system=system, x_column=x_column)
+        for system in systems
+    }
+    reference_system = "mrf" if "mrf" in target_by_system else next(iter(target_by_system), None)
+    cost_limit = None
+    time_limit = None
+    if reference_system is not None:
+        reference_loss = base[base["system"].astype(str) == reference_system].copy()
+        reference_targets = target_by_system.get(reference_system, [])
+        cost_limit = _cdf_reference_axis_limit(reference_loss, reference_targets, "repair_cost_total_usd", 1000.0, x_column)
+        time_limit = _cdf_reference_axis_limit(reference_loss, reference_targets, "repair_time_days", 1.0, x_column)
+
     for system in systems:
-        targets = _representative_design_level_targets(config, im_values, system=system, x_column=x_column)
+        targets = target_by_system.get(system, [])
         if not targets:
             continue
         system_loss = base[base["system"].astype(str) == system].copy()
         if system_loss.empty:
             continue
-        fig, axes = plt.subplots(1, 2, figsize=WIDE_FIGURE_SIZE_IN, sharey=True)
+        fig, axes = plt.subplots(1, 2, figsize=CDF_FIGURE_SIZE_IN, sharey=True)
         _plot_loss_cdf_axis(
             axes[0],
             system_loss,
@@ -1886,6 +2353,7 @@ def _plot_repair_cdf_by_system(
             "Repair cost (kUSD)",
             x_column,
             show_legend=False,
+            x_limit=cost_limit,
         )
         _plot_loss_cdf_axis(
             axes[1],
@@ -1896,32 +2364,29 @@ def _plot_repair_cdf_by_system(
             "Repair time (days)",
             x_column,
             show_legend=False,
+            x_limit=time_limit,
         )
         axes[1].set_ylabel("")
         handles, labels = axes[0].get_legend_handles_labels()
-        title = _system_label(system)
-        if irreparable_ratio is not None:
-            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
-        fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT, y=0.99)
-        if handles:
+        fig.suptitle(_system_label(system), fontsize=DEFAULT_FONT_SIZE_PT, x=0.40, y=0.92)
+        fig.subplots_adjust(left=0.10, right=0.70, bottom=0.19, top=0.86, wspace=0.22)
+        if system == "model_SC_angle_mrf" and handles:
             fig.legend(
                 handles,
                 labels,
-                loc="upper center",
-                bbox_to_anchor=(0.5, 0.92),
-                ncol=min(3, len(handles)),
-                fontsize=6.5,
-                handlelength=1.5,
+                loc="upper left",
+                bbox_to_anchor=(0.73, 0.86),
+                ncol=1,
+                fontsize=DEFAULT_FONT_SIZE_PT,
+                handlelength=1.35,
                 labelspacing=0.18,
                 frameon=False,
             )
-        fig.subplots_adjust(left=0.09, right=0.98, bottom=0.17, top=0.78, wspace=0.16)
         _save(
             fig,
             out / f"{order.get(system, 25)}_repair_cost_time_cdf_{system}{file_suffix}.pdf",
             tight_layout=False,
         )
-
 
 def _recovery_fraction_curve(recovery_time_days: pd.Series, days: np.ndarray) -> np.ndarray:
     """?"""
@@ -1975,18 +2440,18 @@ def _plot_recovery_fraction_by_system(
                 label=_target_label(target),
             )
         title = _system_label(system)
-        if irreparable_ratio is not None:
-            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
         ax.set_title(title)
         ax.set_xlabel("Post-earthquake time (days)")
         ax.set_ylabel("Recovery fraction")
         ax.set_xlim(0.0, float(horizon_days))
-        ax.set_ylim(0.0, 1.02)
+        ax.set_ylim(0.0, 1.0)
+        ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
         handles, _ = ax.get_legend_handles_labels()
-        if handles:
-            fig.subplots_adjust(right=0.68)
+        # 恢复曲线后续会并排使用：MRF 不画图例，但保留与 SC-HSF 相同的右侧空白。
+        fig.subplots_adjust(right=0.68)
+        if system == "model_SC_angle_mrf" and handles:
             _external_legend(ax, handles, anchor_x=1.04)
-        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
+        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}{file_suffix}.pdf", tight_layout=False)
 
 
 def _story_loss_targets(
@@ -2017,7 +2482,8 @@ def _story_loss_targets(
                     "return_period_year": 0,
                 }
             )
-    return targets[:5]
+    targets.extend(_extra_return_period_targets(im_values, selected_ims, system=system, x_column=x_column))
+    return targets
 
 
 def _parse_repair_sample_story(column: str) -> int | None:
@@ -2086,7 +2552,7 @@ def _plot_story_loss_breakdown_by_system(
     file_suffix: str = "",
     irreparable_ratio: float | None = None,
 ) -> None:
-    """?"""
+    """绘制楼层维修费用分布图。"""
 
     order = {"mrf": 29, "angle_mrf": 30, "model_SC_angle_mrf": 31}
     for system in systems:
@@ -2150,30 +2616,26 @@ def _plot_story_loss_breakdown_by_system(
                 label=label_nonstructural,
             )
 
-        title = _system_label(system)
-        if irreparable_ratio is not None:
-            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
-        ax.set_title(title)
+        ax.set_title(_system_label(system))
         ax.set_xlabel("Story")
         ax.set_ylabel("Mean component repair cost (kUSD)")
         ax.set_xticks(stories)
         ax.set_xticklabels([str(story) for story in range(1, config.num_stories + 1)])
         ax.set_xlim(0.42, config.num_stories + 0.58)
         ax.margins(y=0.12)
-        im_text = ", ".join(f"{float(target['selected_im_g']):.2f}" for target in targets)
+        target_text = _compact_return_period_order_label(targets)
         ax.text(
             0.98,
             0.96,
-            f"Bar order by IM: {im_text} g",
+            target_text,
             ha="right",
             va="top",
             transform=ax.transAxes,
-            fontsize=7.0,
+            fontsize=DEFAULT_FONT_SIZE_PT,
             color="#555555",
         )
         ax.legend(loc="upper left")
         _save(fig, out / f"{order.get(system, 31)}_story_repair_cost_breakdown_{system}{file_suffix}.pdf")
-
 
 def _plot_component_contribution_axis(
     ax: plt.Axes,
@@ -2214,7 +2676,7 @@ def _plot_component_contribution_axis(
     )
     ax.set_xticks(x)
     ax.set_xticklabels([_component_label(component_id) for component_id in summary["component_id"]], rotation=90, ha="center")
-    ax.tick_params(axis="x", labelsize=6.5)
+    ax.tick_params(axis="x", labelsize=DEFAULT_FONT_SIZE_PT)
     ax.margins(x=0.01)
 
 
@@ -2230,6 +2692,14 @@ def _plot_component_loss_contributions(
     """ SLEBECE ?"""
 
     order = {"SLE": 20, "DBE": 21, "MCE": 22}
+    # 旧版本每个水准把两个体系放在同一张图内；现在改成每个体系独立出图，
+    # 因此先删除旧组合图，避免和新图混淆。
+    for level in config.levels:
+        old_path = out / f"component_loss_contribution_{level}{file_suffix}.pdf"
+        old_zh_path = out / f"component_loss_contribution_{level}{file_suffix}_zh.svg"
+        for path in (old_path, old_zh_path):
+            if path.exists():
+                path.unlink()
     for index, level in enumerate(config.levels, start=17):
         system_targets = {
             system: target
@@ -2240,45 +2710,43 @@ def _plot_component_loss_contributions(
         if not system_targets:
             continue
         return_period = int(next(iter(system_targets.values()))["return_period_year"])
-        fig, axes = plt.subplots(1, len(systems), figsize=COMPONENT_FIGURE_SIZE_IN, sharey=True)
-        if len(systems) == 1:
-            axes = np.asarray([axes])
-        for ax, system in zip(axes, systems):
-            target = system_targets.get(system)
-            if target is None:
-                _plot_component_contribution_axis(ax, pd.DataFrame(), system)
-                continue
-            selected_im = float(target["selected_im_g"])
-            target_sa = float(target.get("target_sa_g", selected_im))
-            annual_frequency = float(target.get("selected_annual_frequency", np.nan)) if x_column == "annual_frequency" else None
-            contribution = component_repair_cost_contributions(
-                config,
-                system,
-                target_sa,
-                angle_cost_factor=1.0,
-                angle_time_factor=1.0,
-                irreparable_residual_drift_ratio=irreparable_ratio,
-                annual_frequency=annual_frequency,
-            )
-            _plot_component_contribution_axis(ax, contribution, system)
-            ax.set_title(
-                f"{_system_label(system)}\n"
-                rf"$S_a$={target_sa:.3f} g; RP={float(target['return_period_year']):.0f} yr"
-            )
-            ax.set_xlabel("Component")
-        axes[0].set_ylabel("Mean repair cost (kUSD)")
-        title = f"{level} ({return_period}-year)"
-        if irreparable_ratio is not None:
-            title = f"{title}; {_irreparable_ratio_label(irreparable_ratio)}"
-        fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT)
         handles = [
             Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=COMPONENT_CATEGORY_LABELS[category])
             for category, color in COMPONENT_CATEGORY_COLORS.items()
         ]
-        fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.96), ncol=2, frameon=False)
-        fig.subplots_adjust(left=0.09, right=0.98, bottom=0.33, top=0.78, wspace=0.18)
-        figure_order = order.get(level, index)
-        _save(fig, out / f"{figure_order}_component_loss_contribution_{level}{file_suffix}.pdf", tight_layout=False)
+        for system in systems:
+            _style()
+            fig, ax = plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
+            target = system_targets.get(system)
+            if target is None:
+                _plot_component_contribution_axis(ax, pd.DataFrame(), system)
+            else:
+                selected_im = float(target["selected_im_g"])
+                target_sa = float(target.get("target_sa_g", selected_im))
+                annual_frequency = float(target.get("selected_annual_frequency", np.nan)) if x_column == "annual_frequency" else None
+                contribution = component_repair_cost_contributions(
+                    config,
+                    system,
+                    target_sa,
+                    angle_cost_factor=1.0,
+                    angle_time_factor=1.0,
+                    irreparable_residual_drift_ratio=irreparable_ratio,
+                    annual_frequency=annual_frequency,
+                )
+                _plot_component_contribution_axis(ax, contribution, system)
+                ax.set_title(
+                    f"{_system_label(system)}, Sa={target_sa:.3f} g; RP={float(target['return_period_year']):.0f} yr"
+                )
+            ax.set_xlabel("Component")
+            ax.set_ylabel("Mean repair cost (kUSD)")
+            ax.legend(handles=handles, loc="upper right", ncol=1, frameon=True, framealpha=0.82)
+            fig.subplots_adjust(left=0.15, right=0.98, bottom=0.42, top=0.86)
+            figure_order = order.get(level, index)
+            _save(
+                fig,
+                out / f"{figure_order}_component_loss_contribution_{level}_{system}{file_suffix}.pdf",
+                tight_layout=False,
+            )
 
 
 def _plot_mean_repair_time(
@@ -2324,18 +2792,17 @@ def _plot_mean_repair_time(
     ]
 
     ax.set_xticks(x)
-    ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
-    ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
-    ax.set_ylabel("Mean sequential repair time (days)")
-    if irreparable_ratio is not None:
-        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
+    ax.set_xticklabels(x_labels, rotation=90, ha="center")
+    ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else "Sa(T1) (g)")
+    ax.set_ylabel("Mean sequential repair\ntime (days)")
+    ax.tick_params(axis="y", labelrotation=90)
     _add_return_period_lines(ax, x_values, config, x_column=x_column)
-    fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
+    fig.subplots_adjust(left=0.10, bottom=0.30, right=0.68, top=0.96)
     note_handles = []
     if systems:
         order_text = ", ".join(_short_system_label(system) for system in systems)
         note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-    _external_legend(ax, component_handles + note_handles)
+    _external_legend(ax, component_handles + note_handles, anchor_x=1.04)
     _save(fig, out / f"15_mean_repair_time{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
 
 
@@ -2395,24 +2862,83 @@ def _plot_annual_loss_contribution(
                 hatch=hatch,
             )
             bottom = bottom + values
+    ax.set_xticks(x)
+    ax.set_xticklabels(x_labels, rotation=90, ha="center")
+    ax.set_xlabel("Return period (years)")
+    ax.set_ylabel("Mean annual loss\ncontribution (kUSD/year)")
+    ax.tick_params(axis="y", labelrotation=90)
+    _add_return_period_lines(ax, x_values, config, x_column=x_column)
+    fig.subplots_adjust(left=0.11, bottom=0.30, right=0.68, top=0.96)
+    # 年均损失贡献图后续会与时间贡献图并排使用，因此不单独绘制图例；
+    # 但保留右侧空白布局，让坐标轴宽度与带图例版本保持一致。
+    _save(fig, out / f"17_annual_loss_contribution{file_suffix}.pdf", tight_layout=False)
+
+def _plot_annual_time_contribution(
+    config: StudyConfig,
+    base: pd.DataFrame,
+    systems: list[str],
+    x_values: list[float],
+    x_column: str,
+    x_labels: list[str],
+    out: Path,
+    file_suffix: str = "",
+) -> None:
+    """绘制各强度区间对平均年维修时间的贡献图。
+
+    输入为损失样本表中的条件平均顺序维修时间分项；函数按相邻危险性
+    曲线年超越频率差进行加权，输出每个强度区间贡献的天/年。
+    """
+
+    required = {"system", x_column, *[column for column, _, _, _ in TIME_STACK_COLUMNS]}
+    if x_column != "annual_frequency" or not required.issubset(base.columns) or not x_values:
+        return
+
+    fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+    x = np.arange(len(x_values), dtype=float)
+    delta_lambda = _annual_frequency_increments(x_values, x_column)
+    width, offsets = _grouped_bar_layout(len(systems))
+    summary = base.groupby(["system", x_column], as_index=False)[[column for column, _, _, _ in TIME_STACK_COLUMNS]].mean()
+
+    for offset, system in zip(offsets, systems):
+        system_summary = summary[summary["system"] == system].set_index(x_column)
+        positions = x + offset
+        bottom = np.zeros(len(x_values), dtype=float)
+        for column, _, color, hatch in TIME_STACK_COLUMNS:
+            # 条件平均顺序维修时间乘以该强度区间的年发生频率，得到年均时间贡献。
+            conditional_time = np.array(
+                [float(system_summary.loc[value, column]) if value in system_summary.index else 0.0 for value in x_values],
+                dtype=float,
+            )
+            values = conditional_time * delta_lambda
+            ax.bar(
+                positions,
+                values,
+                width=width,
+                bottom=bottom,
+                color=color,
+                edgecolor=_darken(color, 0.50),
+                linewidth=0.25,
+                hatch=hatch,
+            )
+            bottom = bottom + values
+
     component_handles = [
         Patch(facecolor=color, edgecolor=_darken(color, 0.50), hatch=hatch, label=label)
-        for _, label, color, hatch in LOSS_STACK_COLUMNS
+        for _, label, color, hatch in TIME_STACK_COLUMNS
     ]
     ax.set_xticks(x)
-    ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
+    ax.set_xticklabels(x_labels, rotation=90, ha="center")
     ax.set_xlabel("Return period (years)")
-    ax.set_ylabel("Mean annual loss contribution (kUSD/year)")
-    if irreparable_ratio is not None:
-        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
+    ax.set_ylabel("Mean annual repair time\ncontribution (days/year)")
+    ax.tick_params(axis="y", labelrotation=90)
     _add_return_period_lines(ax, x_values, config, x_column=x_column)
-    fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
+    fig.subplots_adjust(left=0.11, bottom=0.30, right=0.68, top=0.96)
     note_handles = []
     if systems:
         order_text = ", ".join(_short_system_label(system) for system in systems)
         note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-    _external_legend(ax, component_handles + note_handles)
-    _save(fig, out / f"17_annual_loss_contribution{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
+    _external_legend(ax, component_handles + note_handles, anchor_x=1.04)
+    _save(fig, out / f"18_annual_time_contribution{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
 
 
 def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
@@ -2455,26 +2981,20 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
                         hatch=hatch,
                     )
                     bottom = bottom + values
-            component_handles = [
-                Patch(facecolor=color, edgecolor=_darken(color, 0.50), hatch=hatch, label=label)
-                for _, label, color, hatch in LOSS_STACK_COLUMNS
-            ]
             ax.set_xticks(x)
-            ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
-            ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
+            ax.set_xticklabels(x_labels, rotation=90, ha="center")
+            ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else "Sa(T1) (g)")
             ax.set_ylabel("Mean repair cost (kUSD)")
-            ax.set_title(_irreparable_ratio_label(ratio))
+            ax.tick_params(axis="y", labelrotation=90)
             _add_return_period_lines(ax, x_values, config, x_column=x_column)
-            fig.subplots_adjust(bottom=0.22, right=0.68, top=0.96)
-            note_handles = []
-            if systems:
-                order_text = ", ".join(_short_system_label(system) for system in systems)
-                note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-            _external_legend(ax, component_handles + note_handles)
-            _save(fig, out / f"14_mean_repair_cost{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
+            # 费用图后续会与时间图并排使用，因此不单独绘制图例；
+            # 但保留右侧空白布局，让坐标轴宽度与带图例版本保持一致。
+            fig.subplots_adjust(left=0.10, bottom=0.30, right=0.68, top=0.96)
+            _save(fig, out / f"14_mean_repair_cost{file_suffix}.pdf", tight_layout=False)
             _plot_collapse_irreparable_probability(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
             _plot_mean_repair_time(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
             _plot_annual_loss_contribution(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
+            _plot_annual_time_contribution(config, base, systems, x_values, x_column, x_labels, out, file_suffix)
             _plot_repair_cdf_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
             _plot_recovery_fraction_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
             _plot_story_loss_breakdown_by_system(config, systems, x_values, x_column, out, file_suffix, ratio)
@@ -2507,10 +3027,9 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
                     label=_system_label(system),
                 )
             ax.set_xticks(x_positions)
-            ax.set_xticklabels(x_labels, rotation=45, ha="right", rotation_mode="anchor")
-            ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else r"$S_a(T_1)$ (g)")
+            ax.set_xticklabels(x_labels, rotation=90, ha="center")
+            ax.set_xlabel("Return period (years)" if x_column == "annual_frequency" else "Sa(T1) (g)")
             ax.set_ylabel("Resilience index")
-            ax.set_title(_irreparable_ratio_label(ratio))
             ax.set_ylim(0.0, 1.02)
             ax.legend(loc="best")
             _save(fig, out / f"19_resilience_index{_scenario_suffix(ratio, _scenario_count(config, ratios))}.pdf")
@@ -2560,8 +3079,6 @@ def _plot_risk_exceedance(
         )
     ax.set_xlabel(xlabel)
     ax.set_xlim(left=0.0)
-    if irreparable_ratio is not None:
-        ax.set_title(_irreparable_ratio_label(irreparable_ratio))
     _format_annual_frequency_axis(ax, config)
     ax.legend(loc="best")
     _save(fig, output_path)
@@ -2625,7 +3142,6 @@ def plot_risk(config: StudyConfig, out: Path) -> None:
                 linewidth=0.35,
             )
             ax.set_ylabel("Mean annual loss (kUSD)")
-            ax.set_title(_irreparable_ratio_label(ratio))
             _save(fig, out / f"18_mean_annual_loss{_scenario_suffix(ratio, _scenario_count(config, ratios))}.pdf")
     if cost_exc_path.exists():
         cost_exc = pd.read_csv(cost_exc_path)
@@ -2712,11 +3228,10 @@ def create_all_figures(config: StudyConfig) -> None:
         plot_ida(config, ida, out)
         plot_node_rotation_boxplots(config, ida, out)
     plot_hazard(config, out)
+    plot_mce_scaled_ground_motion_spectra(config, out)
     if loss_path.exists() and resilience_path.exists():
         plot_loss(config, pd.read_csv(loss_path), pd.read_csv(resilience_path), out)
     plot_risk(config, out)
-
-
 
 
 
