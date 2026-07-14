@@ -196,8 +196,8 @@ LEGACY_FIGURE_NAMES = {
     "31_story_repair_cost_breakdown_model_SC_angle_mrf.pdf",
 }
 # SVG 使用 Times New Roman 显示英文、数字和公式；缺少的中文字形回退到宋体。
-ZH_FONT_FAMILIES = ["Times New Roman", "SimSun"]
-ZH_REQUIRED_FONTS = ("Times New Roman", "SimSun")
+ZH_FONT_FAMILIES = ["Arial", "SimSun"]
+ZH_REQUIRED_FONTS = ("Arial", "SimSun")
 _ZH_FONT_WARNING_EMITTED = False
 ZH_EXACT_TEXT = {
     "Conventional MRF": "普通钢框架",
@@ -362,7 +362,7 @@ def _style() -> None:
     plt.rcParams.update(
         {
             "font.family": "sans-serif",
-            "font.sans-serif": ["Calibri", "Arial", "DejaVu Sans"],
+            "font.sans-serif": ["Arial", "Calibri", "DejaVu Sans"],
             "axes.unicode_minus": False,
             "pdf.fonttype": 42,
             "ps.fonttype": 42,
@@ -557,7 +557,7 @@ def _enforce_svg_font_families(path: Path) -> None:
     svg = path.read_text(encoding="utf-8")
     svg = re.sub(
         r"font-family:\s*[^;\"]+",
-        "font-family: 'Times New Roman', 'SimSun'",
+        "font-family: 'Arial', 'SimSun'",
         svg,
     )
 
@@ -587,9 +587,9 @@ def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_i
         "font.serif": ZH_FONT_FAMILIES,
         "font.sans-serif": ZH_FONT_FAMILIES,
         "mathtext.fontset": "custom",
-        "mathtext.rm": "Times New Roman",
-        "mathtext.it": "Times New Roman:italic",
-        "mathtext.bf": "Times New Roman:bold",
+        "mathtext.rm": "Arial",
+        "mathtext.it": "Arial:italic",
+        "mathtext.bf": "Arial:bold",
         "svg.fonttype": "none",
         "axes.unicode_minus": False,
     }
