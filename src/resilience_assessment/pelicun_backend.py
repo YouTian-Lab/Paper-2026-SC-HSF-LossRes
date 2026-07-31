@@ -259,7 +259,9 @@ def _run_pelicun_group(
     for sample_index in range(len(aggregate)):
         cost = float(repair_cost.iloc[sample_index])
         time_parallel = float(repair_time.iloc[sample_index])
-        recovery_time = min(replacement.replacement_time_days, time_parallel * 1.35)
+        time_sequential = float(repair_time_sequential.iloc[sample_index])
+        # 恢复与韧性分析采用 pelicun 输出的并行维修时间。
+        recovery_time = time_parallel
         rows.append(
             {
                 "system": system,
@@ -272,7 +274,7 @@ def _run_pelicun_group(
                 "irreparable": False,
                 "repair_cost_total_usd": cost,
                 "repair_time_days": time_parallel,
-                "repair_time_sequential_days": float(repair_time_sequential.iloc[sample_index]),
+                "repair_time_sequential_days": time_sequential,
                 "recovery_time_days": recovery_time,
                 "loss_ratio": min(1.0, cost / replacement.replacement_cost_usd),
                 "source_record_count": len(group),

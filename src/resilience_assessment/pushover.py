@@ -75,6 +75,23 @@ def _figure_from_general_model_wrapper(path: Path) -> None:
     _save(fig, path)
 
 
+def _shrink_mode_shape_connection_markers() -> None:
+    """将模态图中的节点标记缩至接近不可见，同时保留支座符号。"""
+
+    for axis in plt.gcf().axes:
+        for line in axis.lines:
+            marker = line.get_marker()
+            # opsvis 用星形 marker 标识 zeroLength/twoNodeLink；同时缩小标记和短线。
+            if marker == "*":
+                line.set_markersize(0.125)
+                line.set_markeredgewidth(0.075)
+                line.set_linewidth(0.075)
+            # 其余字符串 marker 为普通节点；Path 对象形式的支座保持原尺寸。
+            elif isinstance(marker, str):
+                line.set_markersize(0.125)
+                line.set_markeredgewidth(0.075)
+
+
 def _save_default_model(wrapper, path: Path) -> None:
     """调用 GeneralModelWrapper 默认模型绘图函数并保存当前图件。"""
 
@@ -101,7 +118,15 @@ def _plot_model_and_mode(config: StudyConfig, system: str, out: Path) -> None:
     opsv.plot_mode_shape(
         config.pushover.mode_shape_number,
         sfac=False,
+        endDispFlag=0,
         fig_wi_he=DEFAULT_FIGURE_SIZE_IN,
+        fmt_nodes={
+            "color": "black",
+            "linestyle": "None",
+            "linewidth": 0.075,
+            "marker": "s",
+            "markersize": 0.125,
+        },
         fmt_defo={"color": color, "linestyle": "solid", "linewidth": 1.2, "marker": "", "markersize": 1},
         fmt_undefo={
             "color": _lighten(BASE_COLORS["green"], 0.60),
@@ -110,14 +135,8 @@ def _plot_model_and_mode(config: StudyConfig, system: str, out: Path) -> None:
             "marker": "",
             "markersize": 1,
         },
-        fmt_nodes={
-            "color": _darken(color, 0.25),
-            "linestyle": "None",
-            "linewidth": 0.4,
-            "marker": ".",
-            "markersize": 1.2,
-        },
     )
+    _shrink_mode_shape_connection_markers()
     mode_order = {"mrf": 4, "angle_mrf": 5, "model_SC_angle_mrf": 6}.get(system, 6)
     _figure_from_general_model_wrapper(out / f"{mode_order}_mode_shape_{system}.pdf")
     ops.wipe()
@@ -281,7 +300,7 @@ def _representative_imk_hysteresis(config: StudyConfig) -> pd.DataFrame:
         )
 
     response = _run_single_spring_protocol(define_spring)
-    response["model"] = "IMK joints for MRF"
+    response["model"] = "IMK connections for MRF"
     return response
 
 
@@ -309,7 +328,7 @@ def _representative_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
         ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
 
     response = _run_single_spring_protocol(define_spring)
-    response["model"] = "Replaceable energy dissipation joints"
+    response["model"] = "Replaceable energy dissipation connections"
     return response
 
 
@@ -358,7 +377,7 @@ def _representative_sc_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
         ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
 
     response = _run_single_spring_protocol(define_spring)
-    response["model"] = "Self-centering joints"
+    response["model"] = "Self-centering connections"
     return response
 
 
@@ -392,14 +411,14 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
         if old_zh_path.exists():
             old_zh_path.unlink()
     model_colors = {
-        "IMK joints for MRF": _system_color("mrf"),
-        "Replaceable energy dissipation joints": _system_color("angle_mrf"),
-        "Self-centering joints": _system_color("model_SC_angle_mrf"),
+        "IMK connections for MRF": _system_color("mrf"),
+        "Replaceable energy dissipation connections": _system_color("angle_mrf"),
+        "Self-centering connections": _system_color("model_SC_angle_mrf"),
     }
     output_names = {
-        "IMK joints for MRF": "hinge_hysteresis_imk_beam_hinge.pdf",
-        "Replaceable energy dissipation joints": "hinge_hysteresis_replaceable_angle_hinge.pdf",
-        "Self-centering joints": "hinge_hysteresis_sc_complete_node.pdf",
+        "IMK connections for MRF": "hinge_hysteresis_imk_beam_hinge.pdf",
+        "Replaceable energy dissipation connections": "hinge_hysteresis_replaceable_angle_hinge.pdf",
+        "Self-centering connections": "hinge_hysteresis_sc_complete_node.pdf",
     }
     # 三张独立节点滞回图使用共同纵坐标范围，保证自复位节点和另外两个节点可直接比较。
     moment_abs_max = float(np.nanmax(np.abs(hysteresis["moment_kn_m"].to_numpy(dtype=float)))) if not hysteresis.empty else 0.0

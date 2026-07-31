@@ -28,7 +28,11 @@ from MDOFModel.analysis import IDA_2D as mdof_ida_2d
 from MDOFModel.analysis import ReadRecord as mdof_read_record
 
 from .Alpha_CNcode import Alpha_CNcode, Tg_CNcode, alphaMax_CNcode
-from .components import custom_angle_limit_states, mrf_imk_direct_rotation_limit_state_summary
+from .components import (
+    custom_angle_limit_states,
+    mrf_imk_direct_rotation_limit_state_summary,
+    mrf_imk_direct_rotation_limit_states_by_edp,
+)
 from .config import StudyConfig
 from .hazus import hazus_replacement_parameters
 from .ida import (
@@ -62,6 +66,8 @@ STORY_BREAKDOWN_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in STORY_BRE
 COMPONENT_FIGURE_SIZE_CM = (18.0, 8.0)
 COMPONENT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in COMPONENT_FIGURE_SIZE_CM)
 DEFAULT_FONT_SIZE_PT = 12
+# 旋转需求箱线图使用略小字号，避免多子图标签拥挤。
+ROTATION_BOXPLOT_FONT_SIZE_PT = 10
 JOURNAL_DPI = 600
 
 BASE_COLORS = {
@@ -177,7 +183,6 @@ LEGACY_FIGURE_NAMES = {
     "24_drift_profile_DBE.pdf",
     "24_drift_profile_MCE.pdf",
     "24_repair_cost_time_cdf_angle_mrf.pdf",
-    "27_recovery_fraction_angle_mrf.pdf",
     "30_story_repair_cost_breakdown_angle_mrf.pdf",
     "14_mean_repair_cost.pdf",
     "15_mean_repair_time.pdf",
@@ -190,8 +195,6 @@ LEGACY_FIGURE_NAMES = {
     "22_component_loss_contribution_MCE.pdf",
     "23_repair_cost_time_cdf_mrf.pdf",
     "25_repair_cost_time_cdf_model_SC_angle_mrf.pdf",
-    "26_recovery_fraction_mrf.pdf",
-    "28_recovery_fraction_model_SC_angle_mrf.pdf",
     "29_story_repair_cost_breakdown_mrf.pdf",
     "31_story_repair_cost_breakdown_model_SC_angle_mrf.pdf",
 }
@@ -207,11 +210,11 @@ ZH_EXACT_TEXT = {
     "SC-HSF": "自复位混合钢框架",
     "Angle MRF": "角钢框架",
     "IMK beam hinge": "MRF 的 IMK 节点",
-    "IMK joints for MRF": "MRF 的 IMK 节点",
+    "IMK connections for MRF": "MRF 的 IMK 节点",
     "Replaceable-angle hinge": "可更换耗能节点",
-    "Replaceable energy dissipation joints": "可更换耗能节点",
+    "Replaceable energy dissipation connections": "可更换耗能节点",
     "SC complete node": "自复位节点",
-    "Self-centering joints": "自复位节点",
+    "Self-centering connections": "自复位节点",
     "Probability": "概率",
     "Cumulative probability": "累积概率",
     "Annual frequency of exceedance": "年均超越频率",
@@ -224,7 +227,7 @@ ZH_EXACT_TEXT = {
     "Mean annual repair time\ncontribution (days/year)": "平均年维修时间贡献\n（天/年）",
     "Mean component repair cost (kUSD)": "构件平均维修费用（千美元）",
     "Repair cost (kUSD)": "维修费用（千美元）",
-    "Repair time (days)": "维修时间（天）",
+    "Parallel repair time (days)": "并行维修时间（天）",
     "Repair cost threshold (kUSD)": "维修费用阈值（千美元）",
     "Repair time threshold (days)": "维修时间阈值（天）",
     "Post-earthquake time (days)": "震后时间（天）",
@@ -274,12 +277,12 @@ ZH_REPLACEMENTS = (
     ("Conventional MRF", "普通钢框架"),
     ("SC angle", "自复位角钢框架"),
     ("SC-HSF", "自复位混合钢框架"),
-    ("IMK joints for MRF", "MRF 的 IMK 节点"),
-    ("Replaceable energy dissipation joints", "可更换耗能节点"),
-    ("Self-centering joints", "自复位节点"),
+    ("IMK connections for MRF", "MRF 的 IMK 节点"),
+    ("Replaceable energy dissipation connections", "可更换耗能节点"),
+    ("Self-centering connections", "自复位节点"),
     ("Individual intensity levels", "各体系强度点"),
-    ("IMK joint rotation demands for MRF", "MRF 的 IMK 节点转角需求"),
-    ("Replaceable energy dissipation joint rotation demands", "可更换耗能节点转角需求"),
+    ("IMK connection rotation demands for MRF", "MRF 的 IMK 节点转角需求"),
+    ("Replaceable energy dissipation connection rotation demands", "可更换耗能节点转角需求"),
     ("Angle MRF", "角钢框架"),
     ("PRA rotation demand", "PRA 转角需求"),
     ("story rotation demand", "楼层转角需求"),
@@ -1465,8 +1468,13 @@ def _rotation_limit_state_values(config: StudyConfig, system: str) -> list[float
     return _angle_limit_state_values(config)
 
 
-def _draw_angle_limit_state_lines(ax: plt.Axes, limit_states: list[float]) -> list[Line2D]:
-    """Doc."""
+def _draw_angle_limit_state_lines(
+    ax: plt.Axes,
+    limit_states: list[float],
+    *,
+    show_values_in_legend: bool = True,
+) -> list[Line2D]:
+    """绘制 DS1--DS3 转角阈值线，并返回对应的图例句柄。"""
 
     colors = [BASE_COLORS["rose"], BASE_COLORS["purple"], BASE_COLORS["blue"]]
     linestyles = [":", "--", "-."]
@@ -1475,9 +1483,9 @@ def _draw_angle_limit_state_lines(ax: plt.Axes, limit_states: list[float]) -> li
         color = colors[(index - 1) % len(colors)]
         linestyle = linestyles[(index - 1) % len(linestyles)]
         ax.axhline(value, color=color, linestyle=linestyle, linewidth=0.85, alpha=0.92)
-        handles.append(Line2D([], [], color=color, linestyle=linestyle, linewidth=0.85, label=f"DS{index}: {value:.3f} rad"))
+        label = f"DS{index}: {value:.3f} rad" if show_values_in_legend else f"DS{index}"
+        handles.append(Line2D([], [], color=color, linestyle=linestyle, linewidth=0.85, label=label))
     return handles
-
 
 def _rotation_boxplot_axes(count: int) -> tuple[plt.Figure, np.ndarray]:
     """Doc."""
@@ -1505,14 +1513,15 @@ def _format_rotation_boxplot_axis(
 ) -> None:
     """?"""
 
-    ax.set_title(title)
+    ax.set_title(title, fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
     ax.set_xlim(-0.6, max(len(im_values) - 0.4, 0.6))
     ax.set_xticks(np.arange(len(im_values), dtype=float))
     labels = [f"{value:.2f}".rstrip("0").rstrip(".") for value in im_values]
     if label_every_other:
         labels = [label if index % 2 == 0 else "" for index, label in enumerate(labels)]
     # Sa 离散点较多时斜排容易互相压住，统一竖排保证 SC angle PRA 图也清晰。
-    ax.set_xticklabels(labels if show_xticks else [], rotation=90, ha="center", fontsize=DEFAULT_FONT_SIZE_PT)
+    ax.set_xticklabels(labels if show_xticks else [], rotation=90, ha="center", fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
+    ax.tick_params(axis="both", labelsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
 
 
 def _draw_rotation_boxes(ax: plt.Axes, grouped: pd.core.groupby.DataFrameGroupBy, column: str, im_values: list[float], color: str) -> float:
@@ -1641,14 +1650,36 @@ def _plot_rotation_boxplot_panels(
 
     _style()
     color = _system_color(system)
-    limit_states = _rotation_limit_state_values(config, system)
+    common_limit_states = _rotation_limit_state_values(config, system)
+    # 普通 MRF 的外跨与中跨梁端采用不同钢材和 IMK 参数，必须按 PRA
+    # 分别绘制阈值；其他体系仍使用统一的角钢节点损伤阈值。
+    if system == "mrf" and config.model_variant == "imk":
+        limit_states_by_panel = {
+            edp_type: [float(value) for value in values]
+            for edp_type, values in mrf_imk_direct_rotation_limit_states_by_edp(config).items()
+        }
+    else:
+        limit_states_by_panel = {
+            panel_title: common_limit_states
+            for panel_title, _ in panels
+        }
+    all_limit_states = [
+        value
+        for panel_title, _ in panels
+        for value in limit_states_by_panel.get(panel_title, common_limit_states)
+    ]
     fig, axes = _rotation_boxplot_axes(len(panels))
     grouped = frame.groupby("IM_g")
     legend_handles: list[Line2D] = []
     cols = int(round(len(axes) / max(int(np.ceil(len(axes) / 4)), 1))) if len(axes) > 4 else min(len(axes), 2)
     for panel_index, (ax, (panel_title, column)) in enumerate(zip(axes, panels)):
         _draw_rotation_boxes(ax, grouped, column, im_values, color)
-        legend_handles = _draw_angle_limit_state_lines(ax, limit_states)
+        panel_limit_states = limit_states_by_panel.get(panel_title, common_limit_states)
+        legend_handles = _draw_angle_limit_state_lines(
+            ax,
+            panel_limit_states,
+            show_values_in_legend=not (system == "mrf" and config.model_variant == "imk"),
+        )
         show_xticks = len(panels) <= 4 or panel_index >= len(axes) - max(cols, 1)
         label_every_other = title_suffix == "PRA rotation demand" and system == "mrf"
         _format_rotation_boxplot_axis(
@@ -1662,7 +1693,7 @@ def _plot_rotation_boxplot_panels(
     for ax in axes[len(panels) :]:
         ax.set_visible(False)
 
-    y_max = _rotation_boxplot_y_max(frame, panels, limit_states)
+    y_max = _rotation_boxplot_y_max(frame, panels, all_limit_states)
     for ax in axes[: len(panels)]:
         ax.set_ylim(0.0, y_max)
 
@@ -1670,16 +1701,16 @@ def _plot_rotation_boxplot_panels(
     right_margin = 0.82 if legend_handles else 0.99
     plot_center_x = (left_margin + right_margin) * 0.5
     if title_suffix == "PRA rotation demand" and system == "mrf":
-        title = "IMK joint rotation demands for MRF"
+        title = "IMK connection rotation demands for MRF"
     elif title_suffix == "PRA rotation demand" and system == "model_SC_angle_mrf":
-        title = "Replaceable energy dissipation joint rotation demands"
+        title = "Replaceable energy dissipation connection rotation demands"
     else:
         title = f"{_system_label(system)} {title_suffix}"
-    fig.suptitle(title, fontsize=DEFAULT_FONT_SIZE_PT, x=plot_center_x, y=0.98)
+    fig.suptitle(title, fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT, x=plot_center_x, y=0.98)
     bottom_margin = 0.205 if title_suffix == "PRA rotation demand" else 0.16
     xlabel_y = 0.052 if title_suffix == "PRA rotation demand" else 0.045
-    fig.text(plot_center_x, xlabel_y, "Sa(T1) (g)", ha="center", va="center")
-    fig.text(0.012, 0.52, "Peak rotation (rad)", ha="center", va="center", rotation="vertical")
+    fig.text(plot_center_x, xlabel_y, "Sa(T1) (g)", ha="center", va="center", fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
+    fig.text(0.012, 0.52, "Peak rotation (rad)", ha="center", va="center", rotation="vertical", fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
     if legend_handles:
         fig.legend(
             handles=legend_handles,
@@ -1687,7 +1718,7 @@ def _plot_rotation_boxplot_panels(
             bbox_to_anchor=(0.845, 0.55),
             ncol=1,
             frameon=False,
-            fontsize=DEFAULT_FONT_SIZE_PT,
+            fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT,
             handlelength=1.25,
             handletextpad=0.35,
             labelspacing=0.20,
@@ -2361,7 +2392,7 @@ def _plot_repair_cdf_by_system(
             targets,
             "repair_time_days",
             1.0,
-            "Repair time (days)",
+            "Parallel repair time (days)",
             x_column,
             show_legend=False,
             x_limit=time_limit,
@@ -2387,72 +2418,6 @@ def _plot_repair_cdf_by_system(
             out / f"{order.get(system, 25)}_repair_cost_time_cdf_{system}{file_suffix}.pdf",
             tight_layout=False,
         )
-
-def _recovery_fraction_curve(recovery_time_days: pd.Series, days: np.ndarray) -> np.ndarray:
-    """?"""
-
-    recovery = recovery_time_days.astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
-    if recovery.size == 0:
-        return np.zeros_like(days, dtype=float)
-    return np.asarray([(recovery <= day).mean() for day in days], dtype=float)
-
-
-def _plot_recovery_fraction_by_system(
-    config: StudyConfig,
-    base: pd.DataFrame,
-    systems: list[str],
-    im_values: list[float],
-    x_column: str,
-    out: Path,
-    file_suffix: str = "",
-    irreparable_ratio: float | None = None,
-) -> None:
-    """?"""
-
-    required = {"system", "IM_g", "recovery_time_days"}
-    if base.empty or not required.issubset(base.columns):
-        return
-    horizon_days = int(max(365.0, hazus_replacement_parameters(config).replacement_time_days))
-    days = np.linspace(0.0, float(horizon_days), 241)
-    line_styles = ["-", "--", "-.", ":", (0, (5, 1.5)), (0, (3, 1, 1, 1))]
-    order = {"mrf": 26, "angle_mrf": 27, "model_SC_angle_mrf": 28}
-    for system in systems:
-        targets = _representative_design_level_targets(config, im_values, system=system, x_column=x_column)
-        if not targets:
-            continue
-        colors = _representative_target_colors(len(targets))
-        system_loss = base[base["system"].astype(str) == system].copy()
-        if system_loss.empty:
-            continue
-        _style()
-        fig, ax = _subplots()
-        for index, (target, color) in enumerate(zip(targets, colors)):
-            selected_im = float(target["selected_im_g"])
-            group = system_loss[np.isclose(system_loss[x_column].astype(float), selected_im)]
-            if group.empty:
-                continue
-            ax.plot(
-                days,
-                _recovery_fraction_curve(group["recovery_time_days"], days),
-                color=color,
-                linewidth=1.15,
-                linestyle=line_styles[index % len(line_styles)],
-                label=_target_label(target),
-            )
-        title = _system_label(system)
-        ax.set_title(title)
-        ax.set_xlabel("Post-earthquake time (days)")
-        ax.set_ylabel("Recovery fraction")
-        ax.set_xlim(0.0, float(horizon_days))
-        ax.set_ylim(0.0, 1.0)
-        ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
-        handles, _ = ax.get_legend_handles_labels()
-        # 恢复曲线后续会并排使用：MRF 不画图例，但保留与 SC-HSF 相同的右侧空白。
-        fig.subplots_adjust(right=0.68)
-        if system == "model_SC_angle_mrf" and handles:
-            _external_legend(ax, handles, anchor_x=1.04)
-        _save(fig, out / f"{order.get(system, 28)}_recovery_fraction_{system}{file_suffix}.pdf", tight_layout=False)
-
 
 def _story_loss_targets(
     config: StudyConfig,
@@ -2996,7 +2961,6 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             _plot_annual_loss_contribution(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
             _plot_annual_time_contribution(config, base, systems, x_values, x_column, x_labels, out, file_suffix)
             _plot_repair_cdf_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
-            _plot_recovery_fraction_by_system(config, base, systems, x_values, x_column, out, file_suffix, ratio)
             _plot_story_loss_breakdown_by_system(config, systems, x_values, x_column, out, file_suffix, ratio)
             _plot_component_loss_contributions(config, systems, x_values, x_column, out, file_suffix, ratio)
 

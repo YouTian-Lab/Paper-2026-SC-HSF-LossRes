@@ -1271,7 +1271,8 @@ def _aggregate_to_loss_rows(
     for sample_index, (cost, parallel_time, sequential_time) in enumerate(
         zip(total_cost, total_parallel_time, total_sequential_time)
     ):
-        recovery_time = min(replacement.replacement_time_days, float(parallel_time) * 1.35)
+        # 恢复与韧性分析直接采用 pelicun 的并行维修时间，不再引入经验放大系数。
+        recovery_time = float(parallel_time)
         rows.append(
             {
                 "system": system,
@@ -1570,6 +1571,23 @@ def _loss_case_index_from_frame(loss: pd.DataFrame) -> pd.MultiIndex:
     return pd.MultiIndex.from_frame(normalized.drop_duplicates())
 
 
+def synchronize_recovery_time_with_parallel_repair(loss: pd.DataFrame) -> pd.DataFrame:
+    """将恢复时间统一迁移为 pelicun 的并行维修时间。
+
+    输入为保留既有列结构的损失样本表，输出为副本；费用、损伤状态、概率样本以及并行和
+    顺序维修时间均不改变，仅更新 ``recovery_time_days`` 的语义。
+    """
+
+    migrated = loss.copy()
+    if migrated.empty or "repair_time_days" not in migrated.columns:
+        return migrated
+    migrated["recovery_time_days"] = pd.to_numeric(
+        migrated["repair_time_days"],
+        errors="coerce",
+    )
+    return migrated
+
+
 def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> pd.DataFrame:
     """读取可直接复用的损失结果行。
 
@@ -1614,7 +1632,8 @@ def reusable_loss_results(config: StudyConfig, ida: pd.DataFrame, loss_path: Pat
         in complete_keys
         for row in observed.itertuples(index=False)
     ]
-    return loss.loc[keep].copy().reset_index(drop=True)
+    reusable = loss.loc[keep].copy().reset_index(drop=True)
+    return synchronize_recovery_time_with_parallel_repair(reusable)
 
 
 def missing_loss_case_index(config: StudyConfig, ida: pd.DataFrame, loss_path: Path) -> pd.MultiIndex:

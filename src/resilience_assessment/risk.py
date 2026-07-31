@@ -102,6 +102,7 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
         IM_g=("IM_g", "mean"),
         repair_cost_total_usd=("repair_cost_total_usd", "mean"),
         repair_time_days=("repair_time_days", "mean"),
+        repair_time_sequential_days=("repair_time_sequential_days", "mean"),
         recovery_time_days=("recovery_time_days", "mean"),
     )
     summary_rows = []
@@ -115,6 +116,7 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
             d_lambda = np.maximum(0.0, annual - np.r_[annual[1:], 0.0])
             cost = group["repair_cost_total_usd"].to_numpy(dtype=float)
             time = group["repair_time_days"].to_numpy(dtype=float)
+            sequential_time = group["repair_time_sequential_days"].to_numpy(dtype=float)
             recovery = group["recovery_time_days"].to_numpy(dtype=float)
         else:
             system = str(key_values.get("system", ""))
@@ -130,12 +132,14 @@ def build_risk_outputs(loss: pd.DataFrame, hazard_curve: pd.DataFrame, output_di
             d_lambda = np.maximum(0.0, -np.diff(annual, append=0.0))
             cost = _interpolate_metric(group, sa, "repair_cost_total_usd")
             time = _interpolate_metric(group, sa, "repair_time_days")
+            sequential_time = _interpolate_metric(group, sa, "repair_time_sequential_days")
             recovery = _interpolate_metric(group, sa, "recovery_time_days")
         summary_rows.append(
             {
                 **key_values,
                 "mean_annual_loss_usd": float(np.sum(cost * d_lambda)),
                 "mean_annual_repair_time_days": float(np.sum(time * d_lambda)),
+                "mean_annual_repair_time_sequential_days": float(np.sum(sequential_time * d_lambda)),
                 "mean_annual_recovery_time_days": float(np.sum(recovery * d_lambda)),
             }
         )

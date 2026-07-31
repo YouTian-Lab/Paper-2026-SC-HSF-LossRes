@@ -23,6 +23,7 @@ from .loss import (
     missing_loss_case_index,
     reusable_loss_results,
     run_loss_assessment,
+    synchronize_recovery_time_with_parallel_repair,
 )
 from .plots import create_all_figures, create_design_level_figures
 from .pushover import run_cyclic_pushover_stage, run_model_plot_stage
@@ -242,8 +243,10 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
     if ida.empty:
         raise ValueError("损失评估没有可用的共同 lambda 目标点；请检查 hazard 曲线和 IDA 强度范围。")
     if not force_recompute and loss_results_are_complete(config, ida, loss_path):
-        _stage("损失评估：已有结果完整，直接复用")
-        return reusable_loss_results(config, ida, loss_path)
+        _stage("损失评估：已有结果完整，迁移恢复时间后复用")
+        loss = reusable_loss_results(config, ida, loss_path)
+        loss.to_csv(loss_path, index=False)
+        return loss
     if force_recompute and loss_path.exists():
         _stage("损失评估：强制重算，删除旧结果")
         loss_path.unlink()
@@ -265,6 +268,7 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
         # 只把缺失 IM 子集送入 pelicun；倒塌易损性拟合仍使用完整 IDA 表。
         new_loss = run_loss_assessment(config, ida_to_run, collapse_edp=raw_ida)
         loss = merge_incremental_loss_results(reusable_loss, new_loss)
+    loss = synchronize_recovery_time_with_parallel_repair(loss)
     loss.to_csv(loss_path, index=False)
     _stage(f"损失评估：完成并写出 {len(loss)} 行结果")
     return loss
@@ -278,7 +282,10 @@ def run_resilience_stage(config: StudyConfig) -> pd.DataFrame:
     if not loss_path.exists():
         raise FileNotFoundError("请先完成损失评估，再进行韧性评估。")
     _stage("韧性评估：开始")
-    loss = _filter_current_systems(config, pd.read_csv(loss_path))
+    loss = synchronize_recovery_time_with_parallel_repair(
+        _filter_current_systems(config, pd.read_csv(loss_path))
+    )
+    loss.to_csv(loss_path, index=False)
     resilience = run_resilience_assessment(config, loss)
     resilience.to_csv(root / "results" / "resilience_results.csv", index=False)
     _stage("韧性评估：完成")
@@ -297,7 +304,10 @@ def run_risk_stage(config: StudyConfig) -> tuple[pd.DataFrame, pd.DataFrame, pd.
         _stage("年化风险：未找到危险性曲线，跳过")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     _stage("年化风险：开始")
-    loss = _filter_current_systems(config, pd.read_csv(loss_path))
+    loss = synchronize_recovery_time_with_parallel_repair(
+        _filter_current_systems(config, pd.read_csv(loss_path))
+    )
+    loss.to_csv(loss_path, index=False)
     result = build_risk_outputs(loss, pd.read_csv(hazard_path), root / "results")
     _stage("年化风险：完成")
     return result

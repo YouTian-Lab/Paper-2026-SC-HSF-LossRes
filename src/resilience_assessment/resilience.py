@@ -1,4 +1,8 @@
-"""功能恢复轨迹和韧性指数计算模块。"""
+"""功能恢复轨迹和韧性指数计算模块。
+
+使用流程：输入逐样本 pelicun 并行维修时间，将维修完成状态定义为二元功能指标，
+再逐样本积分并取平均得到 365 天韧性指数。输入为损失样本表，输出为分组韧性汇总表。
+"""
 
 from __future__ import annotations
 
@@ -10,25 +14,21 @@ from .config import StudyConfig
 IRREPARABLE_RATIO_COLUMN = "irreparable_residual_drift_ratio"
 
 
-def recovery_trajectory(recovery_time_days: float, loss_ratio: float, horizon_days: int = 365) -> pd.DataFrame:
-    """构造线性功能恢复曲线。
-
-    初始功能折减由损失率控制，恢复时间内线性恢复到 1.0。
-    """
+def recovery_trajectory(recovery_time_days: float, horizon_days: int = 365) -> pd.DataFrame:
+    """构造以维修完成状态表示的二元功能恢复曲线。"""
 
     days = np.arange(0, horizon_days + 1, dtype=float)
-    if recovery_time_days <= 0.0:
-        function = np.ones_like(days)
-    else:
-        function = 1.0 - loss_ratio * np.maximum(0.0, 1.0 - days / recovery_time_days)
+    function = np.where(days < recovery_time_days, 0.0, 1.0)
     return pd.DataFrame({"day": days, "functionality": function})
 
 
-def resilience_index(recovery_time_days: float, loss_ratio: float, horizon_days: int = 365) -> float:
-    """计算指定观察期内的韧性指数。"""
+def resilience_index(recovery_time_days: float, horizon_days: int = 365) -> float:
+    """用二元功能恢复曲线的解析积分计算单个样本的韧性指数。"""
 
-    trajectory = recovery_trajectory(recovery_time_days, loss_ratio, horizon_days)
-    return float(np.trapezoid(trajectory["functionality"], trajectory["day"]) / horizon_days)
+    if horizon_days <= 0:
+        raise ValueError("韧性积分观察期必须大于 0 天。")
+    downtime = np.clip(float(recovery_time_days), 0.0, float(horizon_days))
+    return float(1.0 - downtime / float(horizon_days))
 
 
 def summarize_resilience(config: StudyConfig, loss: pd.DataFrame) -> pd.DataFrame:
@@ -51,8 +51,13 @@ def summarize_resilience(config: StudyConfig, loss: pd.DataFrame) -> pd.DataFram
     rows = []
     for keys, group in loss.groupby(group_cols, dropna=False):
         key_values = dict(zip(group_cols, keys if isinstance(keys, tuple) else (keys,)))
-        recovery = float(group["recovery_time_days"].mean())
-        loss_ratio = float(group["loss_ratio"].mean())
+        recovery_samples = pd.to_numeric(group["repair_time_days"], errors="coerce").dropna()
+        recovery = float(recovery_samples.mean())
+        loss_ratio = float(pd.to_numeric(group["loss_ratio"], errors="coerce").mean())
+        sample_resilience = [
+            resilience_index(recovery_time, 365)
+            for recovery_time in recovery_samples.to_numpy(dtype=float)
+        ]
         rows.append(
             {
                 **key_values,
@@ -60,7 +65,7 @@ def summarize_resilience(config: StudyConfig, loss: pd.DataFrame) -> pd.DataFram
                 "mean_repair_time_days": float(group["repair_time_days"].mean()),
                 "mean_recovery_time_days": recovery,
                 "mean_loss_ratio": loss_ratio,
-                "resilience_index_365d": resilience_index(recovery, loss_ratio, 365),
+                "resilience_index_365d": float(np.mean(sample_resilience)),
             }
         )
     return pd.DataFrame(rows)
