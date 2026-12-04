@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from functools import partial
-import hashlib
-import json
+from multiprocessing import get_context
 from pathlib import Path
 import tempfile
 
@@ -17,6 +17,7 @@ from MDOFModel.analysis import ReadRecord as mdof_read_record
 from MDOFModel.models.GeneralModelWrapper import GeneralModelWrapper
 
 from .components import angle_rotation_edp_types, mrf_imk_rotation_edp_types, sc_angle_rotation_edp_types
+from .cloud_runtime import suppress_dlml_update_notice
 from .config import MaterialConfig, StudyConfig
 from .models import model_angle_mrf as model_angle_mrf_original
 from .models import model_SC_angle_mrf as model_sc_angle_mrf_original
@@ -27,10 +28,20 @@ from .records import GroundMotion, pseudo_spectral_acceleration_g, read_motion_c
 from .utils import installed_package_version, project_root
 
 
+# IDA 地震动、计算步长、并行进程及谱加速度网格（g）。
+IDA_GROUND_MOTION_SOURCE = "fema_p695_default"
+IDA_MAX_RECORDS = None
+IDA_NUM_POOL = 22
+IDA_ANALYSIS_DELTA_T = "AsInRecord"
+IDA_IM_VALUES_G = [0.04, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7, 0.8, 1.0, 1.2, 1.5]
+
+
 G_FACTOR = 9800.0
 LEGACY_BASE_IDA_SCHEMA = "standard_edp_ida2d_bidir_v1"
 LEGACY_ANGLE_IDA_SCHEMA = "angle_rotation_pra8_ida2d_bidir_v1"
 IDA_PERIOD_POLICY = "MDOFModelAutoT1"
+# 默认对未收敛的 SC-HSF 工况并行缩步重算。
+SC_IDA_RETRY_ENABLED = True
 SC_IDA_RETRY_DELTA_T_VALUES = (0.005, 0.0025)
 
 
@@ -61,7 +72,7 @@ def angle_ida_schema(config: StudyConfig) -> str:
 def sc_angle_ida_schema(config: StudyConfig) -> str:
     """返回 SC 外侧角钢节点当前模型版本对应的 IDA EDP schema。"""
 
-    return f"sc_outer_angle_pra4_ida2d_bidir_{effective_model_variant(config, 'model_SC_angle_mrf')}_v1"
+    return f"sc_outer_angle_pra4_ida2d_bidir_{effective_model_variant(config, 'model_SC_angle_mrf')}_minmax_{config.materials.sc_angle_fracture_rotation_rad!r}_v2"
 
 
 def mrf_imk_ida_schema(config: StudyConfig) -> str:
@@ -491,51 +502,32 @@ def create_general_model_wrapper(config: StudyConfig, system: str) -> GeneralMod
     return wrapper
 
 
-def _retry_failed_sc_ida_rows(
-    raw: pd.DataFrame,
-    config: StudyConfig,
-    system: str,
-    period_ref_s: float,
-) -> pd.DataFrame:
-    """对 SC 结构中未收敛的 IDA 点使用更小步长重算。
+class _SilentIDAStatus:
+    """接收 MDOFModel 的单工况进度消息，不让子进程各自刷新终端。"""
 
-    自复位体系含有缝隙、摩擦和预应力等强非线性机制。FEMA P-695 中部分记录原始
-    步长为 0.02 s，直接作为 Newmark 分析步长时容易在强脉冲处出现数值不收敛，
-    MDOFModel 会把该点标记为 ``Iffinish=False``。这里仅对这些失败点做小步长
-    复算，避免把纯数值失败直接计入倒塌概率。
-    """
+    def put(self, message: dict) -> None:
+        """接收并忽略单工况进度 message；总进度由主进程输出。"""
+        pass
 
-    if system != "model_SC_angle_mrf" or raw.empty:
-        return raw
 
-    retried = raw.copy()
-    if "ida_retry_delta_t" not in retried.columns:
-        retried["ida_retry_delta_t"] = ""
-
-    failed_indices = [index for index, row in retried.iterrows() if not _mdof_row_finished(row)]
-    if not failed_indices:
-        return retried
-
+def _retry_sc_ida_case(
+    original_row: pd.Series, *, config: StudyConfig, system: str, period_ref_s: float
+) -> pd.Series:
+    """补算 original_row 对应的记录对和强度；config 为研究配置，system 为体系，period_ref_s 为缩放周期（s）。"""
+    record_x = str(original_row.get("EQRecord_X", original_row.get("EQRecord")))
+    record_y_value = original_row.get("EQRecord_Y")
+    record_y = None if pd.isna(record_y_value) else str(record_y_value)
+    im_value = float(original_row["IM"])
     extra_edp = _extra_edp_for_system(system, config)
-    print(f"[IDA_2D] {system}: retry {len(failed_indices)} non-converged case(s) with smaller DeltaT", flush=True)
-    for index in failed_indices:
-        original_row = retried.loc[index].copy()
-        record_x = str(original_row.get("EQRecord_X", original_row.get("EQRecord")))
-        record_y_value = original_row.get("EQRecord_Y", None)
-        record_y = None if pd.isna(record_y_value) else str(record_y_value)
-        im_value = float(original_row["IM"])
+    replacement = original_row
 
-        replacement: pd.Series | None = None
+    # 每个工况使用单独的 OpenSees 目录，避免同一记录不同强度的并行求解覆盖临时文件。
+    with tempfile.TemporaryDirectory(prefix="sc_ida_retry_") as scratch:
         for retry_delta_t in SC_IDA_RETRY_DELTA_T_VALUES:
             wrapper = create_general_model_wrapper(config, system)
+            wrapper.TmpDir = Path(scratch)
             retry = mdof_ida_2d.IDA_1record(
-                wrapper,
-                [im_value],
-                record_x,
-                period_ref_s,
-                record_y,
-                DeltaT=retry_delta_t,
-                ExtraEDP=extra_edp,
+                wrapper, [im_value], record_x, period_ref_s, record_y, DeltaT=retry_delta_t, ExtraEDP=extra_edp, _status_queue=_SilentIDAStatus(),
             )
             if retry.empty:
                 continue
@@ -543,16 +535,51 @@ def _retry_failed_sc_ida_rows(
             replacement["ida_retry_delta_t"] = _ida_analysis_delta_t_signature(retry_delta_t)
             if _mdof_row_finished(replacement):
                 break
+    return replacement
 
-        if replacement is None:
-            continue
-        for column in replacement.index:
-            if column not in retried.columns:
-                retried[column] = np.nan
-        for column in retried.columns:
-            if column in replacement.index:
-                retried.at[index, column] = replacement[column]
 
+def _retry_failed_sc_ida_rows(
+    raw: pd.DataFrame,
+    config: StudyConfig,
+    system: str,
+    period_ref_s: float,
+) -> pd.DataFrame:
+    """并行补算 raw 中未完成的 SC-HSF 工况；config 提供并行数，system 为体系，period_ref_s 为缩放周期（s）。"""
+    if not SC_IDA_RETRY_ENABLED or system != "model_SC_angle_mrf" or raw.empty:
+        return raw
+
+    tasks = [(index, row) for index, row in raw.iterrows() if not _mdof_row_finished(row)]
+    if not tasks:
+        return raw
+
+    worker = partial(_retry_sc_ida_case, config=config, system=system, period_ref_s=period_ref_s)
+    workers = min(max(1, config.ida_num_pool), len(tasks))
+    print(f"[IDA_2D] {system}: retry {len(tasks)} non-converged case(s) with smaller DeltaT using {workers} process(es)", flush=True)
+
+    # 仅由主进程合并结果；每个子进程只运行独立的 OpenSees 模型。
+    retried = raw.copy()
+    if "ida_retry_delta_t" not in retried:
+        retried["ida_retry_delta_t"] = ""
+    else:
+        retried["ida_retry_delta_t"] = retried["ida_retry_delta_t"].astype(object)
+    def merge_results(results) -> None:
+        """按完成顺序合并 results 的 (原始行号, 补算结果)，并报告总进度。"""
+        converged = 0
+        for completed, (index, replacement) in enumerate(results, start=1):
+            for column, value in replacement.items():
+                if column not in retried.columns:
+                    retried[column] = pd.Series(index=retried.index, dtype=object)
+                retried.at[index, column] = value
+            converged += _mdof_row_finished(replacement)
+            print(f"[IDA_2D] {system} retry: {completed}/{len(tasks)} completed, {converged} converged", flush=True)
+
+    if workers == 1:
+        merge_results((index, worker(row)) for index, row in tasks)
+    else:
+        # 初始化器在子进程导入求解任务之前安装过滤器。
+        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn"), initializer=suppress_dlml_update_notice) as pool:
+            pending = {pool.submit(worker, row): index for index, row in tasks}
+            merge_results((pending[future], future.result()) for future in as_completed(pending))
     return retried
 
 
@@ -902,84 +929,9 @@ def _record_pair_name(record_pair: tuple[str, str]) -> str:
     return name_x if name_x == name_y else f"{name_x}+{name_y}"
 
 
-def _ida_raw_checkpoint_path(
-    config: StudyConfig,
-    system: str,
-    period_ref_s: float,
-    im_values_g: list[float],
-    record_names: list[str],
-    schema_override: str | None = None,
-) -> Path:
-    """返回 MDOFModel ``IDA_2D.Analyze`` 使用的原始断点续算文件路径。
-
-    ``results/ida_results.csv`` 是项目统一结果表，会额外包含体系名、schema 和若干派生
-    EDP 列；MDOFModel 的 ``output_csv`` 应保持它自己的原始格式。因此这里为每个体系
-    单独保存原始 checkpoint，并把 IM 列表、记录集和 EDP schema 写入文件名签名，避免
-    配置变化后误跳过旧工况。
-    """
-
-    schema = schema_override or _ida_schema_for_system(config, system)
-    payload = {
-        "backend": "MDOFModel.IDA_2D",
-        "mdofmodel_version": installed_package_version("MDOFModel"),
-        "schema": schema,
-        "system": system,
-        "period_policy": IDA_PERIOD_POLICY,
-        "materials": config.materials.as_dict(),
-        "material_config_signature": config.materials.signature,
-        "model_t1_s": round(float(period_ref_s), 6),
-        "analysis_delta_t": _ida_analysis_delta_t_signature(config.ida_analysis_delta_t),
-        "im_values_g": [round(float(value), 8) for value in im_values_g],
-        "record_names": list(record_names),
-        "ground_motion_source": config.ida_ground_motion_source,
-        "extra_edp": list(_rotation_edp_types_for_system(config, system)),
-    }
-    signature = hashlib.sha1(
-        json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
-    ).hexdigest()[:12]
-    return project_root() / "tmp" / "ida" / f"mdof_ida2d_{system}_{signature}.csv"
-
-
-def _select_ida_raw_checkpoint(
-    config: StudyConfig,
-    system: str,
-    period_ref_s: float,
-    im_values_g: list[float],
-    record_names: list[str],
-) -> Path:
-    """选择 MDOFModel 原始断点文件，优先使用当前 schema，必要时兼容旧 schema。"""
-
-    current = _ida_raw_checkpoint_path(config, system, period_ref_s, im_values_g, record_names)
-    if current.exists():
-        return current
-    for schema in compatible_ida_schemas(config, system)[1:]:
-        legacy = _ida_raw_checkpoint_path(
-            config,
-            system,
-            period_ref_s,
-            im_values_g,
-            record_names,
-            schema_override=schema,
-        )
-        if legacy.exists():
-            return legacy
-    return current
-
-
-def _ida_case_index_from_frame(frame: pd.DataFrame) -> pd.MultiIndex:
-    """从 IDA 结果表中提取标准化的 ``system-record-IM`` 工况索引。
-
-    ``IM_g`` 用 8 位小数归一，避免 CSV 浮点读写后因为极小误差导致缓存判断失效。
-    """
-
-    required_columns = {"system", "record", "IM_g"}
-    if frame.empty or not required_columns.issubset(frame.columns):
-        return pd.MultiIndex.from_tuples([], names=["system", "record", "IM_g"])
-    normalized = frame.loc[:, ["system", "record", "IM_g"]].copy()
-    normalized["system"] = normalized["system"].astype(str)
-    normalized["record"] = normalized["record"].astype(str)
-    normalized["IM_g"] = normalized["IM_g"].astype(float).round(8)
-    return pd.MultiIndex.from_frame(normalized.drop_duplicates())
+def _ida_raw_checkpoint_path(system: str) -> Path:
+    """返回 system 对应的 MDOFModel 原生断点文件；是否复用由调用方手动决定。"""
+    return project_root() / "tmp" / "ida" / f"mdof_ida2d_{system}.csv"
 
 
 def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
@@ -988,10 +940,7 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     system = str(row.get("system", ""))
     if not {"EQRecord_X", "EQRecord_Y", "MaxDrift_X", "MaxDrift_Y"}.issubset(row.index):
         return False
-    if system == "model_SC_angle_mrf" and not _mdof_row_finished(row):
-        retry_delta_t = row.get("ida_retry_delta_t", "")
-        if pd.isna(retry_delta_t) or str(retry_delta_t).strip() == "":
-            return False
+    sc_unfinished = system == "model_SC_angle_mrf" and not _mdof_row_finished(row)
     if str(row.get("ida_edp_schema", "")) not in compatible_ida_schemas(config, system):
         return False
     if not _row_matches_ida_analysis_delta_t(row, config):
@@ -1002,6 +951,9 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
         return False
     if not _row_matches_material_config(row, config):
         return False
+    # 不丢弃最终仍未完成的 SC 工况；倒塌统计需要计入这些工况。
+    if sc_unfinished:
+        return True
     edp_types = _rotation_edp_types_for_system(config, system)
     if not edp_types:
         return True
@@ -1019,63 +971,6 @@ def _has_current_ida_edp_schema(row: pd.Series, config: StudyConfig) -> bool:
     return True
 
 
-def _reusable_ida_case_index_from_frame(frame: pd.DataFrame, config: StudyConfig) -> pd.MultiIndex:
-    """提取当前代码可复用的 IDA 工况索引。
-
-    角钢体系必须使用当前 IDA_2D 双向 schema，并包含当前要求的 X/Y 双向转角 EDP，
-    以避免继续使用旧的二维缓存或转角代理结果。
-    """
-
-    if frame.empty or not {"system", "record", "IM_g"}.issubset(frame.columns):
-        return pd.MultiIndex.from_tuples([], names=["system", "record", "IM_g"])
-    reusable_mask = [_has_current_ida_edp_schema(row, config) for _, row in frame.iterrows()]
-    return _ida_case_index_from_frame(frame.loc[reusable_mask])
-
-
-def expected_ida_case_index(config: StudyConfig) -> pd.MultiIndex:
-    """返回当前配置下应有的 IDA ``system-record-IM`` 组合索引。
-
-    该函数只做轻量的记录清单检查，不建立 OpenSees 模型，供 ``main.py`` 默认
-    判断是否可以复用既有 IDA 结果。
-    """
-
-    case_tuples: list[tuple[str, str, float]] = []
-    for system in config.systems:
-        if _use_fema_p695_default_records(config):
-            record_names = [
-                _record_pair_name(pair)
-                for pair in _default_fema_p695_record_pairs(config.ida_max_records)
-            ]
-        else:
-            records = select_seed_records(config, system, level="SLE", max_records=config.ida_max_records)
-            record_names = [record.name for record in records]
-        for record_name in record_names:
-            for im_value in config.ida_im_values_g:
-                case_tuples.append((system, record_name, round(float(im_value), 8)))
-    return pd.MultiIndex.from_tuples(case_tuples, names=["system", "record", "IM_g"])
-
-
-def missing_ida_case_index(config: StudyConfig, ida_path: Path) -> pd.MultiIndex:
-    """返回当前 IDA 结果文件中仍缺失的 ``system-record-IM`` 工况。
-
-    该函数只读取已有 CSV，不触发 OpenSees 或 MDOFModel 分析，供主流程判断是否需要
-    调用 MDOFModel 原生断点续算。
-    """
-
-    expected = expected_ida_case_index(config)
-    if not ida_path.exists():
-        return expected
-    try:
-        existing = pd.read_csv(ida_path)
-    except Exception:
-        return expected
-    return expected.difference(_reusable_ida_case_index_from_frame(existing, config))
-
-
-def ida_results_are_complete(config: StudyConfig, ida_path: Path) -> bool:
-    """检查现有 IDA 结果是否覆盖当前配置要求的全部工况。"""
-
-    return len(missing_ida_case_index(config, ida_path)) == 0
 
 
 def run_ida(
@@ -1087,7 +982,7 @@ def run_ida(
 ) -> pd.DataFrame:
     """运行两个结构体系的 IDA 分析。
 
-    本函数参考 MDOFModel 0.8.1 的 ``IDA_2D`` 统一接口，用 ``GeneralModelWrapper`` 操纵既有
+    本函数使用 MDOFModel 的 ``IDA_2D`` 接口，用 ``GeneralModelWrapper`` 操纵既有
     OpenSeesPy 平面模型。每个 FEMA P-695 记录对会分别施加 X、Y 两个分量，IM 取两
     个分量在模型自动一阶周期处谱加速度的几何平均值。断点续算由 MDOFModel 的
     ``Analyze(output_csv=..., restart=...)`` 直接负责，项目侧只做结果标准化。
@@ -1111,7 +1006,7 @@ def run_ida(
         if not record_pairs:
             continue
 
-        raw_checkpoint = _select_ida_raw_checkpoint(config, system, effective_period_s, im_values_g, record_names)
+        raw_checkpoint = _ida_raw_checkpoint_path(system)
         raw_checkpoint.parent.mkdir(parents=True, exist_ok=True)
         print(
             "[IDA_2D] "

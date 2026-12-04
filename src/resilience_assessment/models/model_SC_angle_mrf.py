@@ -148,7 +148,15 @@ def _define_materials(materials: MaterialConfig | None = None) -> None:
 
     for story, (fy, stiffness) in sc_rotational_materials(materials).items():
         mat_tag = 60 + story
-        ops.uniaxialMaterial("Steel02", mat_tag, fy, stiffness, 0.01, 38.0, 0.965, 0.15)
+        _define_fuse_angle_material(mat_tag, fy, stiffness, materials.sc_angle_fracture_rotation_rad)
+
+
+def _define_fuse_angle_material(mat_tag: int, yield_moment: float, stiffness: float, fracture_rotation: float) -> None:
+    """定义角钢转动材料：mat_tag 为对外编号，yield_moment 为屈服弯矩（N·mm），stiffness 为初始刚度（N·mm/rad），fracture_rotation 为对称断裂限值（rad）。"""
+    # 内层保留原滞回本构；外层按局部相对转角截断，假定断裂后整个连接不再传递弯矩。
+    steel_tag = 10000 + mat_tag
+    ops.uniaxialMaterial("Steel02", steel_tag, yield_moment, stiffness, 0.01, 38.0, 0.965, 0.15)
+    ops.uniaxialMaterial("MinMax", mat_tag, steel_tag, "-min", -fracture_rotation, "-max", fracture_rotation)
 
 
 def build_sc_zero_length_rotational_hinge(
@@ -162,9 +170,10 @@ def build_sc_zero_length_rotational_hinge(
 ) -> None:
     """按指定楼层定义 SC 节点代表性零长度转动弹簧。"""
 
+    materials = materials or default_material_config()
     fy, stiffness = sc_rotational_materials(materials)[int(story)]
-    ops.uniaxialMaterial("Steel02", mat_tag, fy, stiffness, 0.01, 38.0, 0.965, 0.15)
-    ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
+    _define_fuse_angle_material(mat_tag, fy, stiffness, materials.sc_angle_fracture_rotation_rad)
+    ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 6)
 
 
 def sc_outer_angle_hinge_tags_by_edp(num_stories: int) -> tuple[tuple[str, tuple[int, ...]], ...]:

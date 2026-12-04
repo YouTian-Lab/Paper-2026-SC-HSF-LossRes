@@ -6,7 +6,7 @@ MRF 的 IMK 梁端节点验证：读取一条 FEMA P-695 默认地震波，按�
 到目标 Sa，记录底层 8 个 IMK 梁端铰的转角-弯矩滞回曲线。
 
 输入：
-    - ``data/default_config.json`` 中的模型、材料和分析配置；
+    - 各模块顶部常量 中的模型、材料和分析配置；
     - MDOFModel 内置 FEMA P-695 地震动；
     - 目标强度 ``target_sa_g``。
 

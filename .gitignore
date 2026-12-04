@@ -1,4 +1,5 @@
 .venv/
+.venv*/
 tmp/
 results/
 figures/
@@ -20,6 +21,12 @@ ppt/
 6C-4.21-D/
 
 论文/
+投稿/
 
 .codex
+/.cloudrun/
+/config_cloudrun.yaml
+/cloudrun_assets/
+/cloud_results/
+/dlml_v2.1.0.zip
 

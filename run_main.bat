@@ -1,4 +1,11 @@
 @echo off
-cd /d "%~dp0"
+setlocal
+cd /d "%~dp0" || exit /b 1
 
-powershell.exe -NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -Command "$env:PATH = '%CD%\.venv;%CD%\.venv\Scripts;%CD%\.venv\Library\bin;' + $env:PATH; .\.venv\python.exe .\main.py"
+rem 使用项目的 uv 环境，避免继承旧终端中的环境路径。
+set "UV_PROJECT_ENVIRONMENT=.venv"
+uv run --locked python main.py
+
+set "rc=%ERRORLEVEL%"
+pause
+exit /b %rc%

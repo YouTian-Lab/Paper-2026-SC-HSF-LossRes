@@ -27,6 +27,16 @@ from .config import StudyConfig
 from .utils import project_root
 
 
+# 设防水准、重现期（年）和规范反应谱参数。
+LEVELS = ["SLE", "DBE", "MCE"]
+HAZARD_RETURN_PERIODS_YEAR = {"SLE": 50, "DBE": 475, "MCE": 2475}
+SEISMIC_DESIGN_LEVEL = "8"
+EQ_GROUP = "2"
+SITE_CLASS = "2"
+DAMPING_RATIO = 0.05
+LEVEL_MAP = {"SLE": "minor", "DBE": "medium", "MCE": "major"}
+
+
 @dataclass(frozen=True)
 class HazardCurve:
     """危险性曲线拟合结果。

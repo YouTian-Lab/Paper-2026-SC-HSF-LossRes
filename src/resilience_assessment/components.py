@@ -4,7 +4,7 @@
 易损性、修复费用和修复工期全部由 pelicun 自带数据库提供。非结构构件由
 MDOFModel 的 ``PelicunLossAssessment.LossAssessment`` 通过 NormQtyPact 自动生成，
 不在本模块中重复定义。只有 ``CUSTOM.REPLACEABLE_ANGLE`` 这类数据库中不存在的新构件，
-才由 ``data/default_config.json`` 提供易损性和后果参数。
+才由 `components.py` 提供易损性和后果参数。
 """
 
 from __future__ import annotations
@@ -19,6 +19,27 @@ from pelicun.assessment import DLCalculationAssessment
 from .config import StudyConfig
 from .models.opensees_imk_common import beam_imk_damage_rotation_limit_states
 from .utils import project_root
+
+
+# 整栋建筑的构件清单和可更换角钢的易损性、维修费用及工时。
+DIRECTIONS = ["1", "2"]
+FRAME_COUNT_PER_DIRECTION = 5.0
+BAY_COUNT_PER_FRAME = 4.0
+COLUMN_COUNT_PER_DIRECTION = 5.0
+MRF_ONE_SIDE_CONNECTIONS_PER_FRAME = 2.0
+MRF_TWO_SIDE_CONNECTIONS_PER_FRAME = 3.0
+CUSTOM_ANGLE_COMPONENT_ID = "CUSTOM.REPLACEABLE_ANGLE"
+CUSTOM_ANGLE_HINGE_POSITIONS_PER_FRAME = 8.0
+CUSTOM_ANGLE_EDP_TYPES = ["PRA1", "PRA2", "PRA3", "PRA4", "PRA5", "PRA6", "PRA7", "PRA8"]
+CUSTOM_ANGLE_DEMAND_TYPE = "Peak Link Rotation Angle"
+CUSTOM_ANGLE_DEMAND_UNIT = "rad"
+CUSTOM_ANGLE_LIMIT_STATES = None
+CUSTOM_ANGLE_LIMIT_STATE_STRAIN_MULTIPLIERS = [3.0, 6.5, 15.0]
+CUSTOM_ANGLE_BETA = 0.4
+CUSTOM_ANGLE_BASE_COST_USD = [250.0, 1000.0, 1800.0]
+CUSTOM_ANGLE_BASE_TIME_DAYS = [0.15, 0.5, 1.0]
+CUSTOM_ANGLE_COST_BETA = 0.3
+CUSTOM_ANGLE_TIME_BETA = 0.4
 
 
 SC_ANGLE_OUTER_EDP_TYPES = ("PRA1", "PRA2", "PRA7", "PRA8")

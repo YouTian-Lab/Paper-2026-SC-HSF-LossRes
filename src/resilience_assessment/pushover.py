@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from functools import partial
 
 import matplotlib
 
@@ -30,26 +31,32 @@ from .models import model_SC_angle_mrf as sc_angle_model
 from .models.opensees_common import (
     X_COORDS,
     beam_dimensions_for_story,
-    create_hybrid_hinge,
-    get_beam_properties,
 )
 from .plots import (
     BASE_COLORS,
     DEFAULT_FIGURE_SIZE_IN,
     _chinese_svg_path,
-    _darken,
     _lighten,
     _save,
     _style,
     _system_color,
     _system_line_style,
     _system_label,
-    _system_marker,
 )
 from .utils import project_root
 
 
+# 循环推覆的屋顶漂移幅值、步长和控制方式。
+TARGET_ROOF_DRIFT_RATIO = 0.03
+LOADING_ROOF_DRIFT_RATIOS = [0.0025, 0.005, 0.01, 0.015, 0.02, 0.025, 0.03]
+STEP_ROOF_DRIFT_RATIO = 0.00005
+CONTROL_FLOOR = "roof"
+MODE_SHAPE_NUMBER = 1
+
+
 HINGE_HYSTERESIS_STORY = 1
+FUSE_HYSTERESIS_MAX_ROTATION_RAD = 0.04  # 图 4(b) 的局部转角幅值；不改变断裂阈值。
+FUSE_HYSTERESIS_FRACTURE_STEP_RAD = 0.00001  # 断裂点附近的局部转角步长。
 HINGE_HYSTERESIS_BAY = 1
 SC_NODE_PT_AREA_MM2 = 3129.0
 SC_NODE_PT_MODULUS_MPA = 198000.0
@@ -181,14 +188,16 @@ def _remove_old_model_stage_figures(out: Path) -> None:
             zh_path.unlink()
 
 
-def _hinge_rotation_protocol() -> np.ndarray:
+def _hinge_rotation_protocol(max_rotation: float = 0.06, extra_rotations: tuple[float, ...] = ()) -> np.ndarray:
     """生成用于节点本构展示的多圈转角加载协议。
 
-    加载幅值覆盖角钢损失模型中的主要限值区间，并在每一级幅值下重复两圈，
+    max_rotation 为最大局部转角幅值（rad），extra_rotations 为需要插入的转角（rad）。
+    每一级幅值重复两圈，
     以便展示节点模型在反复加载下的滞回耗能特征。
     """
 
-    peak_rotations = (0.003, 0.006, 0.009, 0.015, 0.025, 0.035, 0.045, 0.06)
+    peak_rotations = [value for value in (0.003, 0.006, 0.009, 0.015, 0.025, 0.035, 0.045) if value < max_rotation]
+    peak_rotations.append(max_rotation)
     cycles_per_peak = 2
     points_per_branch = 12
     targets = [0.0]
@@ -199,6 +208,10 @@ def _hinge_rotation_protocol() -> np.ndarray:
     rotations: list[float] = [0.0]
     for start, end in zip(targets[:-1], targets[1:]):
         branch = np.linspace(start, end, points_per_branch + 1, endpoint=True)[1:]
+        if extra_rotations:
+            # 只在经过加密点的加载段增加求解步，并保持原加载方向。
+            points = set(branch) | {value for value in extra_rotations if min(start, end) < value < max(start, end)}
+            branch = sorted(points, reverse=end < start)
         rotations.extend(float(value) for value in branch)
     return np.asarray(rotations, dtype=float)
 
@@ -240,13 +253,13 @@ def _analyze_rotation_step(delta_rotation: float) -> int:
     return int(ok)
 
 
-def _run_single_spring_protocol(define_spring) -> pd.DataFrame:
-    """对给定零长度弹簧材料执行多圈转角加载并返回弯矩-转角响应。"""
+def _run_single_spring_protocol(define_spring, max_rotation: float = 0.06, extra_rotations: tuple[float, ...] = ()) -> pd.DataFrame:
+    """用 define_spring 创建弹簧，加载至 max_rotation（rad），并在 extra_rotations（rad）处补算。"""
 
     _setup_single_rotational_spring()
     define_spring(mat_tag=1, element_tag=1, node_i=1, node_j=2)
     _configure_single_spring_analysis()
-    rotations = _hinge_rotation_protocol()
+    rotations = _hinge_rotation_protocol(max_rotation, extra_rotations)
     response = [{"rotation_rad": 0.0, "moment_kn_m": 0.0}]
     current_rotation = 0.0
     try:
@@ -305,29 +318,15 @@ def _representative_imk_hysteresis(config: StudyConfig) -> pd.DataFrame:
 
 
 def _representative_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
-    """计算 Angle-MRF 代表性可更换角钢节点的多圈滞回响应。"""
+    """按 config 指定的钢材，计算 SC-HSF 代表楼层外侧角钢弹簧的弯矩–转角响应。"""
 
-    story = HINGE_HYSTERESIS_STORY
-    bay = HINGE_HYSTERESIS_BAY
-    d, bf, tf, tw = beam_dimensions_for_story(story)
-    ix, my_beam = get_beam_properties(
-        d,
-        bf,
-        tf,
-        tw,
-        fy=config.materials.replaceable_angle_yield_strength_mpa,
-    )
-    span = X_COORDS[bay] - X_COORDS[bay - 1]
-    k_theta = 10.0 * config.materials.elastic_modulus_mpa * ix / span
-    angle_yield_moment = 0.5 * my_beam
+    # 使用与整体 IDA 相同的含断裂角钢本构，在阈值前、阈值处和紧邻阈值后补算。
+    define_spring = partial(sc_angle_model.build_sc_zero_length_rotational_hinge, story=HINGE_HYSTERESIS_STORY, materials=config.materials)
 
-    def define_spring(mat_tag: int, element_tag: int, node_i: int, node_j: int) -> None:
-        """在单自由度试件中定义角钢混合零长度转动弹簧。"""
-
-        create_hybrid_hinge(mat_tag, angle_yield_moment, k_theta)
-        ops.element("zeroLength", element_tag, node_i, node_j, "-mat", mat_tag, "-dir", 3)
-
-    response = _run_single_spring_protocol(define_spring)
+    fracture = config.materials.sc_angle_fracture_rotation_rad
+    offsets = (-FUSE_HYSTERESIS_FRACTURE_STEP_RAD, 0.0, FUSE_HYSTERESIS_FRACTURE_STEP_RAD)
+    extra_rotations = tuple(sign * (fracture + offset) for sign in (1, -1) for offset in offsets)
+    response = _run_single_spring_protocol(define_spring, max_rotation=FUSE_HYSTERESIS_MAX_ROTATION_RAD, extra_rotations=extra_rotations)
     response["model"] = "Replaceable energy dissipation connections"
     return response
 
@@ -384,8 +383,7 @@ def _representative_sc_angle_hysteresis(config: StudyConfig) -> pd.DataFrame:
 def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
     """绘制 IMK、可更换角钢节点和 SC 节点的多圈弯矩-转角滞回曲线。
 
-    可更换角钢节点是节点本构对比的基准对象，因此无论正式分析体系列表中是否
-    包含 ``angle_mrf``，均在该图中绘制其代表性滞回响应。
+    可更换角钢曲线取自 SC-HSF 外侧角钢节点，不采用独立 Angle-MRF 的混合铰。
     """
 
     frames: list[pd.DataFrame] = []
@@ -410,6 +408,12 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
         old_zh_path = out / f"{old_path.stem}_zh.svg"
         if old_zh_path.exists():
             old_zh_path.unlink()
+    _plot_hinge_panels(hysteresis, out)
+    return hysteresis
+
+
+def _plot_hinge_panels(hysteresis: pd.DataFrame, out: Path) -> None:
+    """从 hysteresis 中的节点弯矩–转角记录绘图，并将各子图保存到 out 目录。"""
     model_colors = {
         "IMK connections for MRF": _system_color("mrf"),
         "Replaceable energy dissipation connections": _system_color("angle_mrf"),
@@ -420,7 +424,7 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
         "Replaceable energy dissipation connections": "hinge_hysteresis_replaceable_angle_hinge.pdf",
         "Self-centering connections": "hinge_hysteresis_sc_complete_node.pdf",
     }
-    # 三张独立节点滞回图使用共同纵坐标范围，保证自复位节点和另外两个节点可直接比较。
+    # MRF 子图保留原有量程，两个 SC-HSF 连接子图统一使用 ±400 kN·m。
     moment_abs_max = float(np.nanmax(np.abs(hysteresis["moment_kn_m"].to_numpy(dtype=float)))) if not hysteresis.empty else 0.0
     moment_limit = moment_abs_max * 1.08 if moment_abs_max > 0.0 else 1.0
     for _, group in hysteresis.groupby("model", sort=False):
@@ -431,12 +435,15 @@ def plot_hinge_hysteresis_curve(config: StudyConfig, out: Path) -> pd.DataFrame:
         ax.plot(group["rotation_rad"], group["moment_kn_m"], color=color, linewidth=1.05)
         ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
         ax.axvline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
-        ax.set_title(model)
+        # 图题使用论文术语，保留结果表中原有的模型标识。
+        ax.set_title("Replaceable fuse angle connections" if model == "Replaceable energy dissipation connections" else model)
         ax.set_xlabel("Rotation (rad)")
         ax.set_ylabel("Moment (kN-m)")
-        ax.set_ylim(-moment_limit, moment_limit)
+        limit = moment_limit if model == "IMK connections for MRF" else 400.0
+        ax.set_ylim(-limit, limit)
+        if model == "Replaceable energy dissipation connections":
+            ax.set_xlim(-FUSE_HYSTERESIS_MAX_ROTATION_RAD, FUSE_HYSTERESIS_MAX_ROTATION_RAD)
         _save(fig, out / output_names.get(model, f"hinge_hysteresis_{model.lower().replace(' ', '_')}.pdf"))
-    return hysteresis
 
 
 def _fallback_base_shear(wrapper, roof_disp: np.ndarray, config: StudyConfig) -> np.ndarray:
@@ -825,18 +832,13 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
             group = group.sort_values("step")
             color = _system_color(system)
             line_style = _system_line_style(system)
-            marker = _system_marker(system)
-            markevery = max(len(group) // 18, 1)
             ax.plot(
                 group[x_column],
                 group[y_column],
                 color=color,
                 linewidth=1.25,
                 linestyle=line_style,
-                marker=marker,
-                markevery=markevery,
-                markeredgecolor=_darken(color, 0.45),
-                markeredgewidth=0.35,
+                marker="None",
                 label=_system_label(system),
             )
         ax.axhline(0.0, color=_lighten(BASE_COLORS["green"], 0.80), linewidth=0.6)
@@ -847,15 +849,18 @@ def plot_cyclic_pushover_curve(pushover: pd.DataFrame, out: Path) -> None:
 
     _style()
     fig, ax = plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
-    _draw_pushover_axis(ax, pushover, "roof_displacement_mm", "base_shear_kN", "Roof displacement (mm)", "Base shear (kN)")
-    _save(fig, out / "cyclic_pushover_roof_response.pdf")
+    # 使用分析时按各框架总重归一化的有符号剪力；首层剪力与基底剪力取自同一反力。
+    shear_label = r"Base shear ratio, $V_b/W$"
+    _draw_pushover_axis(ax, pushover, "roof_displacement_mm", "base_shear_coefficient", "Roof displacement (mm)", shear_label)
+    # 推覆图由工作流在确认整组结果和两张 PDF 都已生成后统一同步。
+    _save(fig, out / "cyclic_pushover_roof_response.pdf", sync_manuscript=False)
 
     pushover = pushover.copy()
     pushover["first_story_drift_percent"] = pushover["first_story_drift_ratio"] * 100.0
     _style()
     fig, ax = plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
-    _draw_pushover_axis(ax, pushover, "first_story_drift_percent", "first_story_shear_kN", "First-story drift ratio (%)", "First-story shear (kN)")
-    _save(fig, out / "cyclic_pushover_first_story_response.pdf")
+    _draw_pushover_axis(ax, pushover, "first_story_drift_percent", "base_shear_coefficient", "First-story drift ratio (%)", shear_label)
+    _save(fig, out / "cyclic_pushover_first_story_response.pdf", sync_manuscript=False)
 
 
 def run_cyclic_pushover_stage(config: StudyConfig) -> pd.DataFrame:

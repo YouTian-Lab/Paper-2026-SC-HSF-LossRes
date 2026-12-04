@@ -4,7 +4,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from pathlib import Path
+import math
+
+# 结构布置与材料参数；角钢断裂限值为局部相对转角（rad）。
+NUM_STORIES = 6
+STORY_HEIGHTS_MM = [5000, 4000, 4000, 4000, 4000, 4000]
+SYSTEMS = ["mrf", "model_SC_angle_mrf"]
+MODEL_VARIANT = "imk"
+MAIN_FRAME_STEEL_GRADE = "Q460"
+REPLACEABLE_ANGLE_STEEL_GRADE = "Q235"
+SC_ANGLE_FRACTURE_ROTATION_RAD = 0.030
+EDB_BEAM_SEGMENT_STEEL_GRADE = "Q355"
+MRF_IMK_BEAM_STEEL_GRADES_BY_BAY = {1: "Q355", 4: "Q355"}
+ELASTIC_MODULUS_MPA = 200000.0
+
 
 MODEL_VARIANTS = {"imk", "original"}
 STEEL_GRADE_YIELD_STRENGTH_MPA = {
@@ -27,6 +40,8 @@ class MaterialConfig:
     edb_beam_segment_steel_grade: str
     elastic_modulus_mpa: float
     mrf_imk_beam_steel_grades_by_bay: dict[int, str]
+    # 仅控制 SC-HSF 外侧角钢的局部相对转角断裂限值（rad）。
+    sc_angle_fracture_rotation_rad: float = SC_ANGLE_FRACTURE_ROTATION_RAD
 
     @property
     def main_frame_yield_strength_mpa(self) -> float:
@@ -329,162 +344,98 @@ def _parse_bay_steel_grade_overrides(value: object) -> dict[int, str]:
     return parsed
 
 
-def load_config(path: Path) -> StudyConfig:
-    """从 JSON 文件读取研究配置。
+def load_config() -> StudyConfig:
+    """汇总各分析模块顶部的参数并校验，返回本次运行独立使用的配置对象。"""
+    # 延迟导入避免分析模块导入配置类型时形成循环依赖。
+    from . import components, hazard, ida, loss, pushover, records
 
-    参数
-    ----
-    path:
-        配置文件路径。
-
-    返回
-    ----
-    StudyConfig
-        经过类型转换后的配置对象。
-    """
-
-    with path.open("r", encoding="utf-8") as file:
-        raw = json.load(file)
-    model_variant = str(raw.get("model_variant", "imk")).strip().lower()
-    if model_variant not in MODEL_VARIANTS:
-        allowed = ", ".join(sorted(MODEL_VARIANTS))
-        raise ValueError(f"model_variant 必须为以下之一：{allowed}。")
-    component_raw = raw.get("components", {})
-    components = ComponentConfig(
-        directions=[str(v) for v in component_raw.get("directions", ["1", "2"])],
-        frame_count_per_direction=float(component_raw.get("frame_count_per_direction", 5.0)),
-        bay_count_per_frame=float(component_raw.get("bay_count_per_frame", 4.0)),
-        column_count_per_direction=float(component_raw.get("column_count_per_direction", 5.0)),
-        mrf_one_side_connections_per_frame=float(component_raw.get("mrf_one_side_connections_per_frame", 2.0)),
-        mrf_two_side_connections_per_frame=float(component_raw.get("mrf_two_side_connections_per_frame", 3.0)),
-    )
-    angle_raw = raw.get("custom_angle", {})
-    angle_limit_states_raw = angle_raw.get("limit_states")
-    custom_angle = CustomAngleConfig(
-        component_id=str(angle_raw.get("component_id", "CUSTOM.REPLACEABLE_ANGLE")),
-        hinge_positions_per_frame=float(angle_raw.get("hinge_positions_per_frame", 8.0)),
-        edp_types=[str(v) for v in angle_raw.get("edp_types", [f"PRA{i}" for i in range(1, 9)])],
-        demand_type=str(angle_raw.get("demand_type", "Peak Link Rotation Angle")),
-        demand_unit=str(angle_raw.get("demand_unit", "rad")),
-        limit_states=(
-            None
-            if angle_limit_states_raw is None
-            else [float(v) for v in angle_limit_states_raw]
+    config = StudyConfig(
+        num_stories=NUM_STORIES,
+        story_heights_mm=[float(h) for h in STORY_HEIGHTS_MM],
+        systems=list(SYSTEMS),
+        model_variant=MODEL_VARIANT,
+        materials=MaterialConfig(
+            main_frame_steel_grade=_parse_steel_grade(MAIN_FRAME_STEEL_GRADE, "main_frame_steel_grade"),
+            replaceable_angle_steel_grade=_parse_steel_grade(REPLACEABLE_ANGLE_STEEL_GRADE, "replaceable_angle_steel_grade"),
+            sc_angle_fracture_rotation_rad=SC_ANGLE_FRACTURE_ROTATION_RAD,
+            edb_beam_segment_steel_grade=_parse_steel_grade(EDB_BEAM_SEGMENT_STEEL_GRADE, "edb_beam_segment_steel_grade"),
+            mrf_imk_beam_steel_grades_by_bay=_parse_bay_steel_grade_overrides(dict(MRF_IMK_BEAM_STEEL_GRADES_BY_BAY)),
+            elastic_modulus_mpa=ELASTIC_MODULUS_MPA,
         ),
-        limit_state_strain_multipliers=[
-            float(v)
-            for v in angle_raw.get("limit_state_strain_multipliers", [3.0, 6.5, 15.0])
-        ],
-        beta=float(angle_raw.get("beta", 0.40)),
-        base_cost_usd=[float(v) for v in angle_raw.get("base_cost_usd", [250.0, 1000.0, 1800.0])],
-        base_time_days=[float(v) for v in angle_raw.get("base_time_days", [0.15, 0.50, 1.00])],
-        cost_beta=float(angle_raw.get("cost_beta", 0.30)),
-        time_beta=float(angle_raw.get("time_beta", 0.40)),
-    )
-    angle_threshold_source = (
-        custom_angle.limit_states
-        if custom_angle.limit_states is not None
-        else custom_angle.limit_state_strain_multipliers
-    )
-    if len(angle_threshold_source) != 3 or any(value <= 0.0 for value in angle_threshold_source):
-        raise ValueError("custom_angle 必须定义三个正数损伤状态阈值或应变倍数。")
-    if not angle_threshold_source[0] < angle_threshold_source[1] < angle_threshold_source[2]:
-        raise ValueError("custom_angle 的损伤状态阈值或应变倍数必须严格递增。")
-    loss_raw = raw["loss"]
-    loss_config = LossConfig(
-        collapse_drift_ratio=float(loss_raw["collapse_drift_ratio"]),
-        irreparable_residual_drift_ratios=_parse_positive_float_list(
-            loss_raw["irreparable_residual_drift_ratio"],
-            "irreparable_residual_drift_ratio",
+        levels=list(hazard.LEVELS),
+        ground_motion_dir=records.GROUND_MOTION_DIR,
+        ida_ground_motion_source=ida.IDA_GROUND_MOTION_SOURCE,
+        ida_max_records=ida.IDA_MAX_RECORDS,
+        ida_num_pool=ida.IDA_NUM_POOL,
+        ida_analysis_delta_t=_parse_ida_analysis_delta_t(ida.IDA_ANALYSIS_DELTA_T),
+        ida_im_values_g=list(ida.IDA_IM_VALUES_G),
+        hazard_return_periods_year={level: float(years) for level, years in hazard.HAZARD_RETURN_PERIODS_YEAR.items()},
+        hazard_code=HazardCodeConfig(
+            seismic_design_level=hazard.SEISMIC_DESIGN_LEVEL,
+            eq_group=hazard.EQ_GROUP,
+            site_class=hazard.SITE_CLASS,
+            damping_ratio=hazard.DAMPING_RATIO,
+            level_map=dict(hazard.LEVEL_MAP),
         ),
-        angle_cost_factor_scenarios=[float(v) for v in loss_raw.get("angle_cost_factor_scenarios", [1.0])],
-        angle_time_factor_scenarios=[float(v) for v in loss_raw.get("angle_time_factor_scenarios", [1.0])],
-        rng_seed=int(loss_raw.get("rng_seed", 20260512)),
-        samples_per_case=int(loss_raw.get("samples_per_case", 500)),
-        use_mrf_imk_rotation_components=bool(loss_raw.get("use_mrf_imk_rotation_components", True)),
-    )
-    hazard_code_raw = raw.get("hazard_code", {})
-    hazard_code = HazardCodeConfig(
-        seismic_design_level=str(hazard_code_raw.get("seismic_design_level", "8")),
-        eq_group=str(hazard_code_raw.get("eq_group", "2")),
-        site_class=str(hazard_code_raw.get("site_class", "2")),
-        damping_ratio=float(hazard_code_raw.get("damping_ratio", 0.05)),
-        level_map={
-            str(key): str(value)
-            for key, value in hazard_code_raw.get(
-                "level_map",
-                {"SLE": "minor", "DBE": "medium", "MCE": "major"},
-            ).items()
-        },
-    )
-    loss_grid_raw = raw.get("loss_intensity_grid", {})
-    loss_intensity_grid = LossIntensityGridConfig(
-        source=str(loss_grid_raw.get("source", "hazard_curve")),
-        num_points=int(loss_grid_raw.get("num_points", 20)),
-        scale=str(loss_grid_raw.get("scale", "log")),
-        max_sa_g=float(loss_grid_raw.get("max_sa_g", 1.5)),
-    )
-    materials_raw = raw.get("materials", {})
-    materials = MaterialConfig(
-        main_frame_steel_grade=_parse_steel_grade(
-            materials_raw.get("main_frame_steel_grade", "Q235"),
-            "materials.main_frame_steel_grade",
+        loss_intensity_grid=LossIntensityGridConfig(
+            source=loss.LOSS_INTENSITY_GRID_SOURCE,
+            num_points=loss.LOSS_INTENSITY_GRID_NUM_POINTS,
+            scale=loss.LOSS_INTENSITY_GRID_SCALE,
+            max_sa_g=loss.LOSS_INTENSITY_GRID_MAX_SA_G,
         ),
-        replaceable_angle_steel_grade=_parse_steel_grade(
-            materials_raw.get("replaceable_angle_steel_grade", "Q235"),
-            "materials.replaceable_angle_steel_grade",
-        ),
-        edb_beam_segment_steel_grade=_parse_steel_grade(
-            materials_raw.get("edb_beam_segment_steel_grade", "Q355"),
-            "materials.edb_beam_segment_steel_grade",
-        ),
-        elastic_modulus_mpa=float(materials_raw.get("elastic_modulus_mpa", 200000.0)),
-        mrf_imk_beam_steel_grades_by_bay=_parse_bay_steel_grade_overrides(
-            materials_raw.get("mrf_imk_beam_steel_grades_by_bay")
-        ),
-    )
-    if materials.elastic_modulus_mpa <= 0.0:
-        raise ValueError("materials.elastic_modulus_mpa 必须为正数。")
-    return StudyConfig(
-        num_stories=int(raw["num_stories"]),
-        story_heights_mm=[float(v) for v in raw["story_heights_mm"]],
-        systems=list(raw["systems"]),
-        model_variant=model_variant,
-        materials=materials,
-        levels=list(raw["levels"]),
-        ground_motion_dir=str(raw["ground_motion_dir"]),
-        ida_ground_motion_source=str(raw.get("ida_ground_motion_source", "project_sle")),
-        ida_max_records=None if raw.get("ida_max_records") is None else int(raw.get("ida_max_records", 5)),
-        ida_num_pool=int(raw.get("ida_num_pool", 8)),
-        ida_analysis_delta_t=_parse_ida_analysis_delta_t(raw.get("ida_analysis_delta_t", "AsInRecord")),
-        ida_im_values_g=[float(v) for v in raw["ida_im_values_g"]],
-        hazard_return_periods_year={k: float(v) for k, v in raw["hazard_return_periods_year"].items()},
-        hazard_code=hazard_code,
-        loss_intensity_grid=loss_intensity_grid,
         building=BuildingConfig(
-            occupancy=str(raw["building"].get("occupancy", "RES3")),
-            story_area_m2=float(raw["building"].get("story_area_m2", 432.0)),
-            hazus_structural_type=str(raw["building"].get("hazus_structural_type", "S1")),
-            hazus_design_level=str(raw["building"].get("hazus_design_level", "high-code")),
-            hazus_replacement_time_source=str(
-                raw["building"].get("hazus_replacement_time_source", "recovery_complete")
-            ),
+            occupancy=loss.OCCUPANCY,
+            story_area_m2=loss.STORY_AREA_M2,
+            hazus_structural_type=loss.HAZUS_STRUCTURAL_TYPE,
+            hazus_design_level=loss.HAZUS_DESIGN_LEVEL,
+            hazus_replacement_time_source=loss.HAZUS_REPLACEMENT_TIME_SOURCE,
         ),
-        components=components,
-        custom_angle=custom_angle,
-        loss=loss_config,
+        components=ComponentConfig(
+            directions=list(components.DIRECTIONS),
+            frame_count_per_direction=components.FRAME_COUNT_PER_DIRECTION,
+            bay_count_per_frame=components.BAY_COUNT_PER_FRAME,
+            column_count_per_direction=components.COLUMN_COUNT_PER_DIRECTION,
+            mrf_one_side_connections_per_frame=components.MRF_ONE_SIDE_CONNECTIONS_PER_FRAME,
+            mrf_two_side_connections_per_frame=components.MRF_TWO_SIDE_CONNECTIONS_PER_FRAME,
+        ),
+        custom_angle=CustomAngleConfig(
+            component_id=components.CUSTOM_ANGLE_COMPONENT_ID,
+            hinge_positions_per_frame=components.CUSTOM_ANGLE_HINGE_POSITIONS_PER_FRAME,
+            edp_types=list(components.CUSTOM_ANGLE_EDP_TYPES),
+            demand_type=components.CUSTOM_ANGLE_DEMAND_TYPE,
+            demand_unit=components.CUSTOM_ANGLE_DEMAND_UNIT,
+            limit_states=None if components.CUSTOM_ANGLE_LIMIT_STATES is None else list(components.CUSTOM_ANGLE_LIMIT_STATES),
+            limit_state_strain_multipliers=list(components.CUSTOM_ANGLE_LIMIT_STATE_STRAIN_MULTIPLIERS),
+            beta=components.CUSTOM_ANGLE_BETA,
+            base_cost_usd=list(components.CUSTOM_ANGLE_BASE_COST_USD),
+            base_time_days=list(components.CUSTOM_ANGLE_BASE_TIME_DAYS),
+            cost_beta=components.CUSTOM_ANGLE_COST_BETA,
+            time_beta=components.CUSTOM_ANGLE_TIME_BETA,
+        ),
+        loss=LossConfig(
+            collapse_drift_ratio=loss.COLLAPSE_DRIFT_RATIO,
+            irreparable_residual_drift_ratios=_parse_positive_float_list(list(loss.IRREPARABLE_RESIDUAL_DRIFT_RATIOS), "irreparable_residual_drift_ratio"),
+            angle_cost_factor_scenarios=list(loss.ANGLE_COST_FACTOR_SCENARIOS),
+            angle_time_factor_scenarios=list(loss.ANGLE_TIME_FACTOR_SCENARIOS),
+            rng_seed=loss.RNG_SEED,
+            samples_per_case=loss.SAMPLES_PER_CASE,
+            use_mrf_imk_rotation_components=loss.USE_MRF_IMK_ROTATION_COMPONENTS,
+        ),
         pushover=PushoverConfig(
-            target_roof_drift_ratio=float(raw.get("pushover", {}).get("target_roof_drift_ratio", 0.03)),
-            loading_roof_drift_ratios=(
-                _parse_positive_float_list(
-                    raw.get("pushover", {})["loading_roof_drift_ratios"],
-                    "pushover.loading_roof_drift_ratios",
-                )
-                if "loading_roof_drift_ratios" in raw.get("pushover", {})
-                else []
-            ),
-            step_roof_drift_ratio=float(raw.get("pushover", {}).get("step_roof_drift_ratio", 0.00005)),
-            control_floor=str(raw.get("pushover", {}).get("control_floor", "roof")),
-            mode_shape_number=int(raw.get("pushover", {}).get("mode_shape_number", 1)),
+            target_roof_drift_ratio=pushover.TARGET_ROOF_DRIFT_RATIO,
+            loading_roof_drift_ratios=_parse_positive_float_list(list(pushover.LOADING_ROOF_DRIFT_RATIOS), "loading_roof_drift_ratios"),
+            step_roof_drift_ratio=pushover.STEP_ROOF_DRIFT_RATIO,
+            control_floor=pushover.CONTROL_FLOOR,
+            mode_shape_number=pushover.MODE_SHAPE_NUMBER,
         ),
     )
+    if config.model_variant not in MODEL_VARIANTS:
+        raise ValueError(f"未知模型版本：{config.model_variant}")
+    limits = config.custom_angle.limit_states if config.custom_angle.limit_states is not None else config.custom_angle.limit_state_strain_multipliers
+    if len(limits) != 3 or not 0 < limits[0] < limits[1] < limits[2]:
+        raise ValueError("角钢的三个损伤阈值或应变倍数必须为正且严格递增。")
+    if not math.isfinite(config.materials.sc_angle_fracture_rotation_rad) or config.materials.sc_angle_fracture_rotation_rad <= 0:
+        raise ValueError("角钢断裂转角必须为有限正数。")
+    if config.materials.elastic_modulus_mpa <= 0:
+        raise ValueError("钢材弹性模量必须为正数。")
+    return config

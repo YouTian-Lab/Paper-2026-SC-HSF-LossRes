@@ -39,6 +39,25 @@ from .hazus import hazus_replacement_parameters
 from .utils import installed_package_version, project_root
 
 M2_TO_FT2 = 10.7639104167
+# 损失计算网格、建筑用途、替换时间来源及蒙特卡洛抽样设置。
+LOSS_INTENSITY_GRID_SOURCE = "hazard_curve"
+LOSS_INTENSITY_GRID_NUM_POINTS = 20
+LOSS_INTENSITY_GRID_SCALE = "log"
+LOSS_INTENSITY_GRID_MAX_SA_G = 1.5
+OCCUPANCY = "RES3"
+STORY_AREA_M2 = 432.0
+HAZUS_STRUCTURAL_TYPE = "S1"
+HAZUS_DESIGN_LEVEL = "high-code"
+HAZUS_REPLACEMENT_TIME_SOURCE = "recovery_complete"
+COLLAPSE_DRIFT_RATIO = 0.1
+IRREPARABLE_RESIDUAL_DRIFT_RATIOS = [0.01, 0.005]
+ANGLE_COST_FACTOR_SCENARIOS = [0.5, 1.0, 2.0]
+ANGLE_TIME_FACTOR_SCENARIOS = [1.0]
+RNG_SEED = 20260512
+SAMPLES_PER_CASE = 500
+USE_MRF_IMK_ROTATION_COMPONENTS = True
+
+
 LOSS_BREAKDOWN_COLUMNS = (
     "repair_cost_structural_usd",
     "repair_cost_nonstructural_usd",
@@ -311,6 +330,7 @@ def _loss_config_signature(config: StudyConfig) -> str:
         "model_variant": config.model_variant,
         "materials": config.materials.as_dict(),
         "material_config_signature": config.materials.signature,
+        "sc_angle_fracture_rotation_rad": config.materials.sc_angle_fracture_rotation_rad,
         "mdofmodel_version": installed_package_version("MDOFModel"),
         "ida_period_policy": "MDOFModelAutoT1",
         "ida_analysis_delta_t": config.ida_analysis_delta_t,

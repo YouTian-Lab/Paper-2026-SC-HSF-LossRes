@@ -11,6 +11,10 @@ from .config import StudyConfig
 from .utils import project_root
 
 
+# 可选设计水准分析所用的项目地震动目录。
+GROUND_MOTION_DIR = "data/ground_motions"
+
+
 @dataclass(frozen=True)
 class GroundMotion:
     """单条地震动记录的索引信息。"""

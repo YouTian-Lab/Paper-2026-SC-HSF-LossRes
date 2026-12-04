@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from shutil import copy2
 
 import pandas as pd
 
 from .calibration import run_period_check
 from .config import StudyConfig, load_config
 from .hazard import build_hazard_curve, write_hazard_outputs
-from .ida import ida_results_are_complete, run_ida
+from .ida import run_ida, sc_angle_ida_schema
 from .loss import (
     build_loss_intensity_targets,
     filter_ida_for_loss_cases,
@@ -70,7 +71,7 @@ def load_default_config() -> StudyConfig:
     _stage("读取默认配置并准备项目目录")
     root = project_root()
     ensure_project_dirs(root)
-    return load_config(root / "data" / "default_config.json")
+    return load_config()
 
 
 def check_models(config: StudyConfig) -> pd.DataFrame:
@@ -137,28 +138,19 @@ def _load_ida_results() -> pd.DataFrame:
     return pd.read_csv(ida_path)
 
 
-def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.DataFrame:
-    """运行或复用 IDA 分析结果。
-
-    默认情况下，如果 ``results/ida_results.csv`` 已覆盖当前配置要求的全部
-    ``system-record-IM`` 工况，则直接读取并返回；若结果不完整，则调用 MDOFModel
-    ``IDA_2D.Analyze`` 的原生断点续算功能继续计算。
-    """
+def run_ida_stage(config: StudyConfig, force_recompute: bool | None = False) -> pd.DataFrame:
+    """按手动选择运行 IDA；config 为分析设置，force_recompute 取 False 复用已有汇总、None 从原生断点续算、True 从头重算。"""
 
     root = project_root()
     ida_path = root / "results" / "ida_results.csv"
+    if force_recompute is False and ida_path.is_file():
+        _stage("IDA：按手动设置复用已有汇总表，不检查配置是否变化")
+        return _filter_current_systems(config, pd.read_csv(ida_path))
+
     periods_path = root / "results" / "model_periods.csv"
     if not _period_results_are_current(config, periods_path):
         _stage("IDA 前周期结果缺失或材料配置已变化，先运行模型校核")
         check_models(config)
-
-    if not force_recompute and ida_results_are_complete(config, ida_path):
-        _stage("IDA：已有结果完整，直接复用")
-        return _filter_current_systems(config, pd.read_csv(ida_path))
-
-    if force_recompute and ida_path.exists():
-        _stage("IDA：强制重算，删除旧结果")
-        ida_path.unlink()
 
     periods = pd.read_csv(periods_path)
     period_text = ", ".join(
@@ -174,8 +166,7 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
         config=config,
         im_values_g=config.ida_im_values_g,
         max_records=config.ida_max_records,
-        checkpoint_path=ida_path,
-        restart=force_recompute,
+        restart=force_recompute is True,
     )
     ida.to_csv(ida_path, index=False)
     _stage(f"IDA_2D：完成并写出 {len(ida)} 行结果")
@@ -183,10 +174,24 @@ def run_ida_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Data
 
 
 def run_pushover_stage(config: StudyConfig) -> pd.DataFrame:
-    """运行一圈静力推覆滞回分析。"""
+    """按 config 运行循环静力推覆，并在成功后同步论文所用的两张 PDF。"""
 
-    _stage("静力推覆：一圈滞回分析开始")
+    _stage("静力推覆：循环滞回分析开始")
+    root = project_root()
+    manuscript_figures = root / "论文" / "manuscript" / "figs"
+    figures = [root / "figures" / f"cyclic_pushover_{panel}_response.pdf" for panel in ("roof", "first_story")]
+    previous_mtimes = [path.stat().st_mtime_ns if path.is_file() else None for path in figures]
     result = run_cyclic_pushover_stage(config)
+    if manuscript_figures.is_dir():
+        # 两个体系都完成且两张 PDF 都重新写出时，才用新图替换论文图。
+        if result.empty or not result["success"].all():
+            _stage("静力推覆：分析未全部完成，保留原论文图")
+        elif not all(path.is_file() and path.stat().st_mtime_ns != old for path, old in zip(figures, previous_mtimes)):
+            _stage("静力推覆：未生成两张新 PDF，保留原论文图")
+        else:
+            for path in figures:
+                copy2(path, manuscript_figures / path.name)
+            _stage("静力推覆：已替换 LaTeX 引用的两张滞回图")
     _stage("静力推覆：完成")
     return result
 
@@ -238,6 +243,9 @@ def run_loss_stage(config: StudyConfig, force_recompute: bool = False) -> pd.Dat
     root = project_root()
     loss_path = root / "results" / "loss_results.csv"
     raw_ida = _filter_current_systems(config, _load_ida_results())
+    # 防止在断裂模型的 IDA 尚未更新时，将旧响应标记为新模型的损失结果。
+    if "model_SC_angle_mrf" in config.systems and set(raw_ida.loc[raw_ida["system"] == "model_SC_angle_mrf", "ida_edp_schema"]) != {sc_angle_ida_schema(config)}:
+        raise ValueError("SC-HSF 的 IDA 与当前角钢断裂模型不符，请先更新 IDA。")
     targets = build_loss_intensity_targets(config, raw_ida)
     ida = interpolate_ida_to_loss_targets(config, raw_ida, targets)
     if ida.empty:

@@ -8,6 +8,7 @@ import hashlib
 import json
 import tempfile
 import re
+from shutil import copy2
 import warnings
 
 import matplotlib
@@ -57,8 +58,15 @@ DEFAULT_FIGURE_SIZE_CM = (10.0, 8.0)
 DEFAULT_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in DEFAULT_FIGURE_SIZE_CM)
 WIDE_FIGURE_SIZE_CM = (16.0, 8.0)
 WIDE_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in WIDE_FIGURE_SIZE_CM)
-CDF_FIGURE_SIZE_CM = (14.0, 6.0)
+# 图 11 的费用和时间面板共用此画布尺寸（宽、高），不影响其他柱状图。
+MEAN_REPAIR_FIGURE_SIZE_CM = (12.0, 8.0)
+MEAN_REPAIR_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in MEAN_REPAIR_FIGURE_SIZE_CM)
+# 图 12(a)、(b) 各自的画布尺寸（宽、高，单位 cm）；不含下方共用图例。
+CDF_FIGURE_SIZE_CM = (10.0, 6.0)
 CDF_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in CDF_FIGURE_SIZE_CM)
+# 图 15 两个年均贡献面板各自的画布尺寸（宽、高，单位 cm），不含共用图例。
+ANNUAL_CONTRIBUTION_FIGURE_SIZE_CM = (12.0, 8.0)
+ANNUAL_CONTRIBUTION_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in ANNUAL_CONTRIBUTION_FIGURE_SIZE_CM)
 RECOVERY_FIGURE_SIZE_CM = (10.0, 6.0)
 RECOVERY_FIGURE_SIZE_IN = tuple(value * CM_TO_INCH for value in RECOVERY_FIGURE_SIZE_CM)
 STORY_BREAKDOWN_FIGURE_SIZE_CM = (12.0, 8.0)
@@ -213,6 +221,7 @@ ZH_EXACT_TEXT = {
     "IMK connections for MRF": "MRF 的 IMK 节点",
     "Replaceable-angle hinge": "可更换耗能节点",
     "Replaceable energy dissipation connections": "可更换耗能节点",
+    "Replaceable fuse angle connections": "可更换角钢耗能节点",
     "SC complete node": "自复位节点",
     "Self-centering connections": "自复位节点",
     "Probability": "概率",
@@ -259,6 +268,7 @@ ZH_EXACT_TEXT = {
     "Return period (years)": "重现期（年）",
     "Roof displacement (mm)": "屋顶位移（mm）",
     "Base shear (kN)": "基底剪力（kN）",
+    r"Base shear ratio, $V_b/W$": "基底剪重比",
     "First-story drift ratio (%)": "首层层间位移角（%）",
     "First-story shear (kN)": "首层剪力（kN）",
     "Moment (kN-m)": "弯矩（kN·m）",
@@ -282,7 +292,7 @@ ZH_REPLACEMENTS = (
     ("Self-centering connections", "自复位节点"),
     ("Individual intensity levels", "各体系强度点"),
     ("IMK connection rotation demands for MRF", "MRF 的 IMK 节点转角需求"),
-    ("Replaceable energy dissipation connection rotation demands", "可更换耗能节点转角需求"),
+    ("Replaceable fuse angle connection rotation demands", "可更换耗能节点转角需求"),
     ("Angle MRF", "角钢框架"),
     ("PRA rotation demand", "PRA 转角需求"),
     ("story rotation demand", "楼层转角需求"),
@@ -429,8 +439,16 @@ def _polish_axes(ax: plt.Axes) -> None:
     for spine in ax.spines.values():
         spine.set_linewidth(0.6)
         spine.set_color(AXIS_COLOR)
-    ax.tick_params(axis="both", which="both", direction="in", top=True, right=True)
-    if ax.get_xscale() == "log" or ax.get_yscale() == "log":
+    # 有损失比副轴时，该侧只绘制百分比刻度，不再镜像主轴刻度。
+    secondary_ids = {child.get_gid() for child in ax.child_axes}
+    ax.tick_params(axis="both", which="both", direction="in", top="loss-ratio-top" not in secondary_ids, right="loss-ratio-right" not in secondary_ids)
+    if ax.get_gid() == "pra-boxplot":
+        # 图9保留顶部向内刻度，只翻转底部刻度；去掉网格以突出损伤阈值。
+        ax.grid(False, which="both", axis="both")
+        ax.tick_params(axis="x", pad=4)
+        for tick in ax.xaxis.get_major_ticks() + ax.xaxis.get_minor_ticks():
+            tick.tick1line.set_marker(matplotlib.markers.TICKDOWN)
+    elif ax.get_xscale() == "log" or ax.get_yscale() == "log":
         ax.grid(True, which="major", color=GRID_COLOR, linewidth=0.35, alpha=0.72)
         ax.grid(True, which="minor", color=GRID_COLOR, linewidth=0.25, alpha=0.35)
     else:
@@ -606,8 +624,25 @@ def _save_chinese_svg(fig: plt.Figure, path: Path, *, tight_layout: bool, bbox_i
     _enforce_svg_font_families(zh_path)
 
 
-def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None) -> None:
-    """保存英文 PDF 和对应中文 SVG，文件名不带数字编号前缀。"""
+def _sync_manuscript_figure(path: Path) -> None:
+    """若 path 是正式输出目录中正文引用的 PDF，则同步到论文插图目录。"""
+    root = project_root()
+    manuscript = root / "论文" / "manuscript"
+    tex = manuscript / "manuscript.tex"
+    if path.resolve().parent != (root / "figures").resolve() or not tex.is_file():
+        return
+    # 手工绘制的图即使在项目输出目录存在，也不由 Python 覆盖。
+    if path.name in {"structural configuration.pdf", "OpenseesModeling.pdf", "ResilienceIndex.pdf"}:
+        return
+    references = re.findall(r"\\includegraphics(?:\s*\[[^\]]*\])?\s*\{figs/([^{}]+\.pdf)\}", tex.read_text(encoding="utf-8"))
+    if path.name in references:
+        destination = manuscript / "figs" / path.name
+        destination.parent.mkdir(exist_ok=True)
+        copy2(path, destination)
+
+
+def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches: str | None = None, sync_manuscript: bool = True) -> None:
+    """保存 fig 到 path；tight_layout 控制自动布局，bbox_inches 控制裁边，sync_manuscript 控制论文同步。"""
 
     path = _strip_figure_number_prefix(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -616,6 +651,8 @@ def _save(fig: plt.Figure, path: Path, *, tight_layout: bool = True, bbox_inches
         fig.tight_layout(pad=0.45)
     try:
         fig.savefig(path, dpi=JOURNAL_DPI, bbox_inches=bbox_inches or "tight", pad_inches=0.025)
+        if sync_manuscript:
+            _sync_manuscript_figure(path)
         _save_chinese_svg(fig, path, tight_layout=tight_layout, bbox_inches=bbox_inches)
     except PermissionError:
         warnings.warn(f"{path}", RuntimeWarning, stacklevel=2)
@@ -738,7 +775,7 @@ def _irreparable_ratio_label(ratio: float) -> str:
 def _prepare_ida_data(ida: pd.DataFrame) -> pd.DataFrame:
     """ IDA ?"""
 
-    required = {"system", "record", "IM_g", "max_pid"}
+    required = {"system", "record", "IM_g", "max_pid", "collapse"}
     if ida.empty or not required.issubset(ida.columns):
         return pd.DataFrame(columns=list(required))
     return ida.dropna(subset=["system", "record", "IM_g", "max_pid"]).copy()
@@ -752,11 +789,13 @@ def _draw_ida_system(ax: plt.Axes, group: pd.DataFrame, system: str, show_label:
     for _, record_group in group.groupby("record"):
         record_group = record_group.sort_values("IM_g")
         ax.plot(record_group["max_pid"] * 100.0, record_group["IM_g"], color=record_color, linewidth=0.45, alpha=0.58)
-    mean = group.groupby("IM_g", as_index=False)["max_pid"].mean()
+    # 细线保留各记录对的结果；粗线只统计未倒塌工况，没有样本的强度点留空。
+    noncollapse = group.loc[group["collapse"].notna() & ~_bool_series(group["collapse"])]
+    median = noncollapse.groupby("IM_g")["max_pid"].median().reindex(sorted(group["IM_g"].unique()))
     label = _system_label(system) if show_label else None
     ax.plot(
-        mean["max_pid"] * 100.0,
-        mean["IM_g"],
+        median.to_numpy() * 100.0,
+        median.index,
         marker=_system_marker(system),
         markersize=3.2,
         markeredgecolor=_darken(color, 0.45),
@@ -1690,6 +1729,12 @@ def _plot_rotation_boxplot_panels(
             label_every_other=label_every_other,
         )
 
+        if title_suffix == "PRA rotation demand":
+            ax.set_gid("pra-boxplot")
+            # (a) 的四列和 (b) 的两列各自共用底部横坐标标题。
+            if ax.get_subplotspec().is_last_row():
+                ax.set_xlabel(r"$S_a(T_1)$ (g)", fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
+
     for ax in axes[len(panels) :]:
         ax.set_visible(False)
 
@@ -1703,13 +1748,14 @@ def _plot_rotation_boxplot_panels(
     if title_suffix == "PRA rotation demand" and system == "mrf":
         title = "IMK connection rotation demands for MRF"
     elif title_suffix == "PRA rotation demand" and system == "model_SC_angle_mrf":
-        title = "Replaceable energy dissipation connection rotation demands"
+        title = "Replaceable fuse angle connection rotation demands"
     else:
         title = f"{_system_label(system)} {title_suffix}"
     fig.suptitle(title, fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT, x=plot_center_x, y=0.98)
     bottom_margin = 0.205 if title_suffix == "PRA rotation demand" else 0.16
     xlabel_y = 0.052 if title_suffix == "PRA rotation demand" else 0.045
-    fig.text(plot_center_x, xlabel_y, "Sa(T1) (g)", ha="center", va="center", fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
+    if title_suffix != "PRA rotation demand":
+        fig.text(plot_center_x, xlabel_y, "Sa(T1) (g)", ha="center", va="center", fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
     fig.text(0.012, 0.52, "Peak rotation (rad)", ha="center", va="center", rotation="vertical", fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT)
     if legend_handles:
         fig.legend(
@@ -1717,7 +1763,9 @@ def _plot_rotation_boxplot_panels(
             loc="upper left",
             bbox_to_anchor=(0.845, 0.55),
             ncol=1,
-            frameon=False,
+            frameon=title_suffix == "PRA rotation demand",
+            edgecolor=AXIS_COLOR,
+            fancybox=False,
             fontsize=ROTATION_BOXPLOT_FONT_SIZE_PT,
             handlelength=1.25,
             handletextpad=0.35,
@@ -2374,7 +2422,8 @@ def _plot_repair_cdf_by_system(
         system_loss = base[base["system"].astype(str) == system].copy()
         if system_loss.empty:
             continue
-        fig, axes = plt.subplots(1, 2, figsize=CDF_FIGURE_SIZE_IN, sharey=True)
+        # 在固定画布内按坐标标题、刻度和副轴的实际尺寸自动分配边距。
+        fig, axes = plt.subplots(1, 2, figsize=CDF_FIGURE_SIZE_IN, sharey=True, layout="constrained")
         _plot_loss_cdf_axis(
             axes[0],
             system_loss,
@@ -2399,24 +2448,21 @@ def _plot_repair_cdf_by_system(
         )
         axes[1].set_ylabel("")
         handles, labels = axes[0].get_legend_handles_labels()
-        fig.suptitle(_system_label(system), fontsize=DEFAULT_FONT_SIZE_PT, x=0.40, y=0.92)
-        fig.subplots_adjust(left=0.10, right=0.70, bottom=0.19, top=0.86, wspace=0.22)
-        if system == "model_SC_angle_mrf" and handles:
-            fig.legend(
-                handles,
-                labels,
-                loc="upper left",
-                bbox_to_anchor=(0.73, 0.86),
-                ncol=1,
-                fontsize=DEFAULT_FONT_SIZE_PT,
-                handlelength=1.35,
-                labelspacing=0.18,
-                frameon=False,
-            )
+        _loss_ratio_axis(axes[0], config, "top")
+        fig.suptitle(_system_label(system), fontsize=DEFAULT_FONT_SIZE_PT)
+        # 自动布局主要预留标题的高度；窄面板中，过长的横轴标题在单位前换行。
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        for ax in axes:
+            if ax.xaxis.label.get_window_extent(renderer).width > ax.get_window_extent(renderer).width:
+                ax.set_xlabel(ax.get_xlabel().replace(" (", "\n("))
+        if system == systems[0]:
+            _save_shared_legend(handles, labels, out / f"cdf_legend{file_suffix}.pdf")
         _save(
             fig,
             out / f"{order.get(system, 25)}_repair_cost_time_cdf_{system}{file_suffix}.pdf",
             tight_layout=False,
+            bbox_inches=fig.bbox_inches.frozen(),
         )
 
 def _story_loss_targets(
@@ -2599,6 +2645,7 @@ def _plot_story_loss_breakdown_by_system(
             fontsize=DEFAULT_FONT_SIZE_PT,
             color="#555555",
         )
+        _loss_ratio_axis(ax, config, "right")
         ax.legend(loc="upper left")
         _save(fig, out / f"{order.get(system, 31)}_story_repair_cost_breakdown_{system}{file_suffix}.pdf")
 
@@ -2679,6 +2726,8 @@ def _plot_component_loss_contributions(
             Patch(facecolor=color, edgecolor=_darken(color, 0.50), label=COMPONENT_CATEGORY_LABELS[category])
             for category, color in COMPONENT_CATEGORY_COLORS.items()
         ]
+        # 先绘完当前回归周期的两个体系，再根据较高的柱统一纵轴。
+        level_panels = []
         for system in systems:
             _style()
             fig, ax = plt.subplots(figsize=DEFAULT_FIGURE_SIZE_IN)
@@ -2706,12 +2755,49 @@ def _plot_component_loss_contributions(
             ax.set_ylabel("Mean repair cost (kUSD)")
             ax.legend(handles=handles, loc="upper right", ncol=1, frameon=True, framealpha=0.82)
             fig.subplots_adjust(left=0.15, right=0.98, bottom=0.42, top=0.86)
+            level_panels.append((system, fig, ax))
+        shared_top = max(ax.get_ylim()[1] for _, _, ax in level_panels)
+        for system, fig, ax in level_panels:
+            ax.set_ylim(0, shared_top)
             figure_order = order.get(level, index)
             _save(
                 fig,
                 out / f"{figure_order}_component_loss_contribution_{level}_{system}{file_suffix}.pdf",
                 tight_layout=False,
             )
+
+
+def _loss_ratio_axis(ax, config, side, annual=False):
+    """ax 为费用主轴，config 提供整栋重建成本，side 指定轴位置，annual 标识年化贡献。"""
+    # 将千美元换算为整栋建筑重建成本的百分比。
+    factor = 100_000 / hazus_replacement_parameters(config).replacement_cost_usd
+    if annual:
+        # 年化贡献以千分之一百分点为单位，即刻度 1 表示 0.001%/年。
+        factor *= 1000
+    transforms = (lambda cost: cost * factor, lambda percent: percent / factor)
+    if side == "top":
+        axis = ax.secondary_xaxis("top", functions=transforms)
+        axis.set_xlabel("Loss ratio (%)")
+    else:
+        axis = ax.secondary_yaxis("right", functions=transforms)
+        axis.set_ylabel(r"Loss ratio ($10^{-3}$ %/year)" if annual else "Loss ratio (%)")
+        if annual:
+            axis.tick_params(axis="y", labelrotation=90)
+    axis.set_gid(f"loss-ratio-{side}")
+    axis.tick_params(direction="in")
+
+
+def _save_shared_legend(handles, labels, path):
+    """handles 为图例符号，labels 为文字，path 为独立图例的输出路径。"""
+    fig = plt.figure(figsize=(1, 0.4))
+    fig.legend(handles, labels, loc="center", ncol=len(labels), frameon=False, handlelength=1.35, columnspacing=1.0)
+    _save(fig, path, tight_layout=False)
+
+
+def _save_bar_panel(fig, path):
+    """fig 为费用或时间面板，path 为输出路径；保留相同的绘图区与页面尺寸。"""
+    fig.subplots_adjust(left=0.14, right=0.85, bottom=0.32, top=0.95)
+    _save(fig, path, tight_layout=False, bbox_inches=fig.bbox_inches.frozen())
 
 
 def _plot_mean_repair_time(
@@ -2730,7 +2816,7 @@ def _plot_mean_repair_time(
     required = {"system", x_column, *[column for column, _, _, _ in TIME_STACK_COLUMNS]}
     if not required.issubset(base.columns) or not x_values:
         return
-    fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+    fig, ax = plt.subplots(figsize=MEAN_REPAIR_FIGURE_SIZE_IN)
     x = np.arange(len(x_values), dtype=float)
     width, offsets = _grouped_bar_layout(len(systems))
     summary = base.groupby(["system", x_column], as_index=False)[[column for column, _, _, _ in TIME_STACK_COLUMNS]].mean()
@@ -2762,13 +2848,8 @@ def _plot_mean_repair_time(
     ax.set_ylabel("Mean sequential repair\ntime (days)")
     ax.tick_params(axis="y", labelrotation=90)
     _add_return_period_lines(ax, x_values, config, x_column=x_column)
-    fig.subplots_adjust(left=0.10, bottom=0.30, right=0.68, top=0.96)
-    note_handles = []
-    if systems:
-        order_text = ", ".join(_short_system_label(system) for system in systems)
-        note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-    _external_legend(ax, component_handles + note_handles, anchor_x=1.04)
-    _save(fig, out / f"15_mean_repair_time{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
+    _save_shared_legend(component_handles, [handle.get_label() for handle in component_handles], out / f"mean_legend{file_suffix}.pdf")
+    _save_bar_panel(fig, out / f"15_mean_repair_time{file_suffix}.pdf")
 
 
 def _annual_frequency_increments(x_values: list[float], x_column: str) -> np.ndarray:
@@ -2801,7 +2882,7 @@ def _plot_annual_loss_contribution(
     required = {"system", x_column, *[column for column, _, _, _ in LOSS_STACK_COLUMNS]}
     if x_column != "annual_frequency" or not required.issubset(base.columns) or not x_values:
         return
-    fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+    fig, ax = plt.subplots(figsize=ANNUAL_CONTRIBUTION_FIGURE_SIZE_IN)
     x = np.arange(len(x_values), dtype=float)
     delta_lambda = _annual_frequency_increments(x_values, x_column)
     width, offsets = _grouped_bar_layout(len(systems))
@@ -2833,10 +2914,8 @@ def _plot_annual_loss_contribution(
     ax.set_ylabel("Mean annual loss\ncontribution (kUSD/year)")
     ax.tick_params(axis="y", labelrotation=90)
     _add_return_period_lines(ax, x_values, config, x_column=x_column)
-    fig.subplots_adjust(left=0.11, bottom=0.30, right=0.68, top=0.96)
-    # 年均损失贡献图后续会与时间贡献图并排使用，因此不单独绘制图例；
-    # 但保留右侧空白布局，让坐标轴宽度与带图例版本保持一致。
-    _save(fig, out / f"17_annual_loss_contribution{file_suffix}.pdf", tight_layout=False)
+    _loss_ratio_axis(ax, config, "right", annual=True)
+    _save_bar_panel(fig, out / f"17_annual_loss_contribution{file_suffix}.pdf")
 
 def _plot_annual_time_contribution(
     config: StudyConfig,
@@ -2858,7 +2937,7 @@ def _plot_annual_time_contribution(
     if x_column != "annual_frequency" or not required.issubset(base.columns) or not x_values:
         return
 
-    fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+    fig, ax = plt.subplots(figsize=ANNUAL_CONTRIBUTION_FIGURE_SIZE_IN)
     x = np.arange(len(x_values), dtype=float)
     delta_lambda = _annual_frequency_increments(x_values, x_column)
     width, offsets = _grouped_bar_layout(len(systems))
@@ -2897,13 +2976,8 @@ def _plot_annual_time_contribution(
     ax.set_ylabel("Mean annual repair time\ncontribution (days/year)")
     ax.tick_params(axis="y", labelrotation=90)
     _add_return_period_lines(ax, x_values, config, x_column=x_column)
-    fig.subplots_adjust(left=0.11, bottom=0.30, right=0.68, top=0.96)
-    note_handles = []
-    if systems:
-        order_text = ", ".join(_short_system_label(system) for system in systems)
-        note_handles.append(Line2D([], [], color="none", label=f"Bar order: {order_text}"))
-    _external_legend(ax, component_handles + note_handles, anchor_x=1.04)
-    _save(fig, out / f"18_annual_time_contribution{file_suffix}.pdf", tight_layout=False, bbox_inches="tight")
+    _save_shared_legend(component_handles, [handle.get_label() for handle in component_handles], out / f"annual_legend{file_suffix}.pdf")
+    _save_bar_panel(fig, out / f"18_annual_time_contribution{file_suffix}.pdf")
 
 
 def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame, out: Path) -> None:
@@ -2925,7 +2999,7 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             if not systems:
                 continue
             file_suffix = _scenario_suffix(ratio, _scenario_count(config, ratios))
-            fig, ax = plt.subplots(figsize=WIDE_FIGURE_SIZE_IN)
+            fig, ax = plt.subplots(figsize=MEAN_REPAIR_FIGURE_SIZE_IN)
             x = np.arange(len(x_values), dtype=float)
             width, offsets = _grouped_bar_layout(len(systems))
             summary = base.groupby(["system", x_column], as_index=False)[[column for column, _, _, _ in LOSS_STACK_COLUMNS]].mean()
@@ -2952,10 +3026,8 @@ def plot_loss(config: StudyConfig, loss: pd.DataFrame, resilience: pd.DataFrame,
             ax.set_ylabel("Mean repair cost (kUSD)")
             ax.tick_params(axis="y", labelrotation=90)
             _add_return_period_lines(ax, x_values, config, x_column=x_column)
-            # 费用图后续会与时间图并排使用，因此不单独绘制图例；
-            # 但保留右侧空白布局，让坐标轴宽度与带图例版本保持一致。
-            fig.subplots_adjust(left=0.10, bottom=0.30, right=0.68, top=0.96)
-            _save(fig, out / f"14_mean_repair_cost{file_suffix}.pdf", tight_layout=False)
+            _loss_ratio_axis(ax, config, "right")
+            _save_bar_panel(fig, out / f"14_mean_repair_cost{file_suffix}.pdf")
             _plot_collapse_irreparable_probability(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
             _plot_mean_repair_time(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
             _plot_annual_loss_contribution(config, base, systems, x_values, x_column, x_labels, out, file_suffix, ratio)
@@ -3045,7 +3117,11 @@ def _plot_risk_exceedance(
     ax.set_xlim(left=0.0)
     _format_annual_frequency_axis(ax, config)
     ax.legend(loc="best")
-    _save(fig, output_path)
+    if threshold_column == "repair_cost_threshold_usd":
+        _loss_ratio_axis(ax, config, "top")
+    # 两个面板留出相同的顶部空间，保持绘图区等高且底部对齐。
+    fig.subplots_adjust(left=0.21, right=0.95, bottom=0.18, top=0.80)
+    _save(fig, output_path, tight_layout=False, bbox_inches=fig.bbox_inches.frozen())
 
 
 def _smooth_exceedance_curve(x_values: np.ndarray, annual_frequency: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
